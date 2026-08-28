@@ -15,7 +15,7 @@ The plugin deliberately does **not** implement a relay and does not send file by
 - Resume only from a verified chunk boundary; modified partial data is rejected.
 - Existing destinations and destination symlinks are never overwritten.
 - Final `fsync` followed by an inode-checked, atomic, no-clobber publish on file systems that support hard links.
-- A durable published receipt lets the exact same transfer/source/manifest retry converge after publication without treating unrelated existing files as successful.
+- A durable published receipt lets the exact same transfer/source/manifest retry converge after publication without treating unrelated existing files as successful. If the user later removes or moves the published file, the next transfer safely garbage-collects the validated orphan receipt and may reuse the name.
 - Explicit `cancel` removes only resume files whose identity and sidecar binding still match; process interruption keeps resumable data.
 
 ## Fleet integration

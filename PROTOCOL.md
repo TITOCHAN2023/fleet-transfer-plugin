@@ -117,7 +117,11 @@ the sidecar remains as a `published` receipt. A new round with the exact same
 binding and manifest reopens and hashes the destination, reports the full
 resume offset, accepts the repeated commit, and converges to `complete`. A
 missing/mismatched receipt or any content/path mismatch never grants
-idempotency and never permits overwrite.
+idempotency and never permits overwrite. If the user later removes or moves the
+published destination and no partial exists, the next open may garbage-collect
+only a structurally valid `published` receipt for that exact destination. The
+receipt is quarantined by verified inode and destination, partial, and sidecar
+paths are rechecked; any concurrent replacement fails closed and is preserved.
 
 Stable application and local status codes include `invalid_request`,
 `unsupported_version`, `unknown_action`, `invalid_path`, `unsafe_source`,

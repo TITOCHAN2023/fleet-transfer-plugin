@@ -45,8 +45,14 @@ const (
 )
 
 var (
-	linkTargetFile      = os.Link
-	afterTargetFileLink = func(string) {}
+	linkTargetFile                = os.Link
+	linkOrphanReceipt             = os.Link
+	afterTargetFileLink           = func(string) {}
+	createOrphanReceiptQuarantine = func(directory string) (string, error) {
+		return os.MkdirTemp(directory, ".fleet-transfer-receipt-*")
+	}
+	afterOrphanReceiptQuarantine = func(string) {}
+	syncOrphanReceiptDirectory   = syncDirectory
 )
 
 func openTarget(input targetInput) (*targetFile, error) {
@@ -102,6 +108,15 @@ func openTarget(input targetInput) (*targetFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !partExists && stateExists {
+		reaped, err := target.reapOrphanPublishedReceipt()
+		if err != nil {
+			return nil, err
+		}
+		if reaped {
+			stateExists = false
+		}
+	}
 	if partExists != stateExists {
 		return nil, problem("partial_conflict", "partial file and resume state must both exist")
 	}
@@ -115,6 +130,144 @@ func openTarget(input targetInput) (*targetFile, error) {
 		return nil, err
 	}
 	return target, nil
+}
+
+// reapOrphanPublishedReceipt releases a destination name after the user has
+// removed or moved a successfully published file. It deliberately accepts no
+// identity from the new request: the receipt proves only that the missing
+// destination used to be ours, not that the next transfer is related to it.
+//
+// The receipt is first opened and decoded, then moved by verified inode into a
+// private quarantine. Destination and partial paths are checked again after
+// that move. A concurrent replacement is never removed or overwritten.
+func (t *targetFile) reapOrphanPublishedReceipt() (bool, error) {
+	stateFile, err := openRegularUnmodified(t.sidecar, os.O_RDONLY)
+	if err != nil {
+		return false, err
+	}
+	stateInfo, err := stateFile.Stat()
+	if err != nil {
+		_ = stateFile.Close()
+		return false, problem("io_error", "stat published resume state: %v", err)
+	}
+	if stateInfo.Size() > maxHeader {
+		_ = stateFile.Close()
+		return false, problem("partial_conflict", "resume state exceeds %d bytes", maxHeader)
+	}
+	state, decodeErr := decodeState(stateFile)
+	closeErr := stateFile.Close()
+	if decodeErr != nil {
+		return false, decodeErr
+	}
+	if closeErr != nil {
+		return false, problem("io_error", "close published resume state: %v", closeErr)
+	}
+	if !validOrphanPublishedReceipt(state, t.destination) {
+		return false, problem("partial_conflict", "orphan resume state is not a valid published receipt")
+	}
+
+	directory := filepath.Dir(t.destination)
+	quarantine, err := createOrphanReceiptQuarantine(directory)
+	if err != nil {
+		return false, problem("io_error", "create receipt cleanup quarantine: %v", err)
+	}
+	if err := os.Chmod(quarantine, 0o700); err != nil {
+		_ = os.Remove(quarantine)
+		return false, problem("io_error", "protect receipt cleanup quarantine: %v", err)
+	}
+	defer os.Remove(quarantine)
+
+	quarantined := filepath.Join(quarantine, "receipt")
+	if err := moveVerified(t.sidecar, quarantined, stateInfo); err != nil {
+		return false, err
+	}
+	receiptQuarantined := true
+	defer func() {
+		if receiptQuarantined {
+			_ = removeVerifiedRegular(quarantined, stateInfo)
+		}
+	}()
+	afterOrphanReceiptQuarantine(quarantined)
+
+	_, destinationExists, destinationErr := inspectDestination(t.destination)
+	partialExists, partialErr := pathExists(t.partial)
+	if destinationErr != nil || destinationExists || partialErr != nil || partialExists {
+		if err := restoreOrphanReceipt(quarantined, t.sidecar, stateInfo); err != nil {
+			return false, err
+		}
+		receiptQuarantined = false
+		switch {
+		case destinationErr != nil:
+			return false, destinationErr
+		case destinationExists:
+			return false, problem("target_exists", "destination appeared while cleaning published receipt")
+		case partialErr != nil:
+			return false, partialErr
+		default:
+			return false, problem("partial_conflict", "partial file appeared while cleaning published receipt")
+		}
+	}
+
+	// Another owner may have installed a new sidecar without a partial. Do not
+	// restore over it and do not let create() replace it.
+	if stateExists, err := pathExists(t.sidecar); err != nil {
+		return false, err
+	} else if stateExists {
+		return false, problem("partial_conflict", "resume state appeared while cleaning published receipt")
+	}
+	if err := removeVerifiedRegular(quarantined, stateInfo); err != nil {
+		return false, err
+	}
+	receiptQuarantined = false
+	// Receipt cleanup is only garbage collection. Unlike publication, it does
+	// not need to fail on filesystems (notably Windows) that reject directory
+	// fsync: a crash may resurrect the receipt, and the next open safely reaps it
+	// again. No user data or idempotency proof is weakened.
+	_ = syncOrphanReceiptDirectory(directory)
+	return true, nil
+}
+
+func validOrphanPublishedReceipt(state resumeState, destination string) bool {
+	chunkSize, err := normalizedChunk(state.ChunkSize)
+	return err == nil &&
+		state.V == resumeStateVersion &&
+		state.Phase == resumePhasePublished &&
+		state.Destination == destination &&
+		state.Size >= 0 && state.Size <= maxSafeInteger &&
+		validHash(state.SHA256) &&
+		state.ChunkSize == chunkSize &&
+		validateBinding("transfer_id", state.TransferID, 128) == nil &&
+		validHash(state.SourceSHA256) &&
+		state.VerifiedOffset == state.Size &&
+		state.PrefixSHA256 == state.SHA256
+}
+
+func restoreOrphanReceipt(source, target string, expected os.FileInfo) error {
+	current, err := os.Lstat(source)
+	if err != nil || current.Mode()&os.ModeSymlink != 0 || !current.Mode().IsRegular() || !os.SameFile(expected, current) {
+		return problem("unsafe_target", "quarantined resume state was replaced before restore")
+	}
+	// A hard link is the portable no-replace primitive available on every
+	// filesystem this plugin supports (publication itself requires it). Unlike
+	// Rename, it cannot overwrite a sidecar installed between check and restore.
+	if err := linkOrphanReceipt(source, target); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return problem("unsafe_target", "resume state was replaced while cleaning published receipt")
+		}
+		return problem("io_error", "restore published receipt: %v", err)
+	}
+	restored, err := os.Lstat(target)
+	if err != nil || restored.Mode()&os.ModeSymlink != 0 || !restored.Mode().IsRegular() || !os.SameFile(expected, restored) {
+		cause := problem("unsafe_target", "restored resume state was replaced")
+		if err == nil && linkStillMatchesSource(source, restored) {
+			return cleanupLinkedFailure(target, restored, cause)
+		}
+		return cause
+	}
+	if err := removeVerifiedRegular(source, expected); err != nil {
+		return err
+	}
+	return nil
 }
 
 func inspectDestination(path string) (os.FileInfo, bool, error) {

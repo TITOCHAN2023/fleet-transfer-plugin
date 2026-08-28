@@ -579,6 +579,270 @@ func TestPublishedReceiptDoesNotBlessReplacedDestination(t *testing.T) {
 	assertFile(t, destination, replacement)
 }
 
+func TestOrphanPublishedReceiptAllowsDestinationReuse(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+
+	newData := []byte("a new unrelated transfer may reuse the deleted destination")
+	input := targetRequest(destination, manifestFor("new-source.bin", newData, transportChunk))
+	input.TransferID = "new-transfer"
+	input.SourceSHA256 = hashText("new-source")
+	reused, err := openTarget(input)
+	if err != nil {
+		t.Fatalf("deleted published destination remained reserved: %v", err)
+	}
+	defer reused.close()
+	if reused.state.Phase != resumePhaseReceiving || reused.state.TransferID != input.TransferID {
+		t.Fatalf("reused target state = %+v", reused.state)
+	}
+	digest := sha256.Sum256(newData)
+	if err := reused.writeChunk(0, newData, hex.EncodeToString(digest[:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := reused.commit(); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, destination, newData)
+	assertNoGlob(t, filepath.Join(filepath.Dir(destination), ".fleet-transfer-receipt-*"))
+}
+
+func TestOrphanReceiptCleanupPreservesConcurrentDestination(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	replacement := []byte("destination installed during receipt cleanup")
+	originalHook := afterOrphanReceiptQuarantine
+	afterOrphanReceiptQuarantine = func(string) {
+		if err := os.WriteFile(destination, replacement, 0o600); err != nil {
+			t.Errorf("install replacement: %v", err)
+		}
+	}
+	t.Cleanup(func() { afterOrphanReceiptQuarantine = originalHook })
+
+	_, err := openTarget(targetRequest(destination, target.manifest))
+	assertErrorCode(t, err, "target_exists")
+	assertFile(t, destination, replacement)
+	if _, err := readState(target.sidecar); err != nil {
+		t.Fatalf("published receipt was not restored: %v", err)
+	}
+	assertNoGlob(t, filepath.Join(filepath.Dir(destination), ".fleet-transfer-receipt-*"))
+}
+
+func TestOrphanReceiptCleanupPreservesConcurrentPartial(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	foreign := []byte("partial installed during receipt cleanup")
+	originalHook := afterOrphanReceiptQuarantine
+	afterOrphanReceiptQuarantine = func(string) {
+		if err := os.WriteFile(target.partial, foreign, 0o600); err != nil {
+			t.Errorf("install partial: %v", err)
+		}
+	}
+	t.Cleanup(func() { afterOrphanReceiptQuarantine = originalHook })
+
+	_, err := openTarget(targetRequest(destination, target.manifest))
+	assertErrorCode(t, err, "partial_conflict")
+	assertFile(t, target.partial, foreign)
+	if _, err := readState(target.sidecar); err != nil {
+		t.Fatalf("published receipt was not restored: %v", err)
+	}
+	assertNoGlob(t, filepath.Join(filepath.Dir(destination), ".fleet-transfer-receipt-*"))
+}
+
+func TestOrphanReceiptCleanupDoesNotOverwriteConcurrentSidecar(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	replacement := []byte("unrelated sidecar must survive")
+	originalHook := afterOrphanReceiptQuarantine
+	afterOrphanReceiptQuarantine = func(string) {
+		if err := os.WriteFile(target.sidecar, replacement, 0o600); err != nil {
+			t.Errorf("install sidecar: %v", err)
+		}
+	}
+	t.Cleanup(func() { afterOrphanReceiptQuarantine = originalHook })
+
+	_, err := openTarget(targetRequest(destination, target.manifest))
+	assertErrorCode(t, err, "partial_conflict")
+	assertFile(t, target.sidecar, replacement)
+	assertMissing(t, destination)
+	assertMissing(t, target.partial)
+	assertNoGlob(t, filepath.Join(filepath.Dir(destination), ".fleet-transfer-receipt-*"))
+}
+
+func TestOrphanReceiptRestorePreservesSidecarReplacedAfterLink(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	destinationReplacement := []byte("force receipt restore")
+	originalHook := afterOrphanReceiptQuarantine
+	afterOrphanReceiptQuarantine = func(string) {
+		if err := os.WriteFile(destination, destinationReplacement, 0o600); err != nil {
+			t.Errorf("install destination: %v", err)
+		}
+	}
+	originalLink := linkOrphanReceipt
+	linkedReceipt := target.sidecar + ".linked"
+	sidecarReplacement := []byte("sidecar installed after no-replace link")
+	linkOrphanReceipt = func(source, destination string) error {
+		if err := os.Link(source, destination); err != nil {
+			return err
+		}
+		if err := os.Rename(destination, linkedReceipt); err != nil {
+			return err
+		}
+		return os.WriteFile(destination, sidecarReplacement, 0o600)
+	}
+	t.Cleanup(func() {
+		afterOrphanReceiptQuarantine = originalHook
+		linkOrphanReceipt = originalLink
+	})
+
+	_, err := openTarget(targetRequest(destination, target.manifest))
+	assertErrorCode(t, err, "unsafe_target")
+	assertFile(t, destination, destinationReplacement)
+	assertFile(t, target.sidecar, sidecarReplacement)
+	if _, err := readState(linkedReceipt); err != nil {
+		t.Fatalf("linked original receipt was unexpectedly deleted: %v", err)
+	}
+}
+
+func TestOrphanReceiptCleanupPreservesReceiptWhenQuarantineCreationFails(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	originalReceipt, err := os.ReadFile(target.sidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalCreate := createOrphanReceiptQuarantine
+	createOrphanReceiptQuarantine = func(string) (string, error) {
+		return "", errors.New("injected quarantine failure")
+	}
+	t.Cleanup(func() { createOrphanReceiptQuarantine = originalCreate })
+
+	_, err = openTarget(targetRequest(destination, target.manifest))
+	assertErrorCode(t, err, "io_error")
+	assertFile(t, target.sidecar, originalReceipt)
+	assertMissing(t, destination)
+	assertMissing(t, target.partial)
+}
+
+func TestOrphanReceiptCleanupTreatsDirectorySyncAsBestEffort(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	originalSync := syncOrphanReceiptDirectory
+	syncOrphanReceiptDirectory = func(string) error {
+		return errors.New("directory sync unsupported")
+	}
+	t.Cleanup(func() { syncOrphanReceiptDirectory = originalSync })
+
+	reused, err := openTarget(targetRequest(destination, target.manifest))
+	if err != nil {
+		t.Fatalf("best-effort cleanup sync blocked reuse: %v", err)
+	}
+	defer reused.close()
+	if reused.state.Phase != resumePhaseReceiving {
+		t.Fatalf("reused target state = %+v", reused.state)
+	}
+}
+
+func TestOrphanReceiptCleanupDoesNotDeleteQuarantineReplacement(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	replacement := []byte("quarantined receipt replacement must survive")
+	var replacedPath string
+	originalHook := afterOrphanReceiptQuarantine
+	afterOrphanReceiptQuarantine = func(path string) {
+		replacedPath = path
+		if err := os.Remove(path); err != nil {
+			t.Errorf("remove quarantined receipt: %v", err)
+			return
+		}
+		if err := os.WriteFile(path, replacement, 0o600); err != nil {
+			t.Errorf("replace quarantined receipt: %v", err)
+		}
+	}
+	t.Cleanup(func() { afterOrphanReceiptQuarantine = originalHook })
+
+	_, err := openTarget(targetRequest(destination, target.manifest))
+	assertErrorCode(t, err, "unsafe_target")
+	if replacedPath == "" {
+		t.Fatal("receipt was not quarantined")
+	}
+	assertFile(t, replacedPath, replacement)
+	assertMissing(t, destination)
+	assertMissing(t, target.partial)
+}
+
+func TestOnlyValidPublishedReceiptCanBeReaped(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	state, err := readState(target.sidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Phase = resumePhasePublishing
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target.sidecar, append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = openTarget(targetRequest(destination, target.manifest))
+	assertErrorCode(t, err, "partial_conflict")
+	restored, err := readState(target.sidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Phase != resumePhasePublishing {
+		t.Fatalf("non-published state was changed: %+v", restored)
+	}
+}
+
 func TestPublishedRetryRejectsReplacementAfterOpen(t *testing.T) {
 	target, destination, _ := targetReadyToCommit(t)
 	if err := target.commit(); err != nil {
