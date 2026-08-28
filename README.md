@@ -11,6 +11,8 @@ The plugin deliberately does **not** implement a relay and does not send file by
 - Source is a regular file, never a symbolic link, and stays open on the same file descriptor from pre-hash through streaming.
 - SHA-256 for the complete file and every chunk.
 - A fixed 32 KiB chunk size and bounded memory.
+- A 10 GiB default file-size ceiling on both peers. `FLEET_TRANSFER_MAX_BYTES` may set a stricter or larger local byte limit.
+- The target keeps 1 GiB free by default and rechecks capacity every 64 MiB while receiving. `FLEET_TRANSFER_MIN_FREE_BYTES` configures the local reserve in bytes (`0` explicitly disables it).
 - A `0600` partial file and private state sidecar in the destination directory.
 - Resume only from a verified chunk boundary; modified partial data is rejected.
 - Existing destinations and destination symlinks are never overwritten.

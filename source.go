@@ -15,6 +15,14 @@ type sourceFile struct {
 }
 
 func openSource(input sourceInput) (*sourceFile, error) {
+	limits, err := loadTransferLimits()
+	if err != nil {
+		return nil, err
+	}
+	return openSourceWithLimits(input, limits)
+}
+
+func openSourceWithLimits(input sourceInput, limits transferLimits) (*sourceFile, error) {
 	chunkSize, err := normalizedChunk(input.ChunkSize)
 	if err != nil {
 		return nil, err
@@ -37,6 +45,9 @@ func openSource(input sourceInput) (*sourceFile, error) {
 	if before.Size() > maxSafeInteger {
 		return nil, problem("invalid_path", "source is larger than the protocol limit")
 	}
+	if err := limits.checkSize(before.Size()); err != nil {
+		return nil, err
+	}
 
 	file, err := os.Open(path)
 	if err != nil {
@@ -56,14 +67,17 @@ func openSource(input sourceInput) (*sourceFile, error) {
 	if !after.Mode().IsRegular() || !os.SameFile(before, after) {
 		return nil, problem("unsafe_source", "source changed while it was being opened")
 	}
+	if err := limits.checkSize(after.Size()); err != nil {
+		return nil, err
+	}
 	current, err := os.Lstat(path)
 	if err != nil || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(after, current) {
 		return nil, problem("unsafe_source", "source changed while it was being opened")
 	}
 
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return nil, problem("io_error", "hash source: %v", err)
+	digest, err := hashExactly(file, after.Size())
+	if err != nil {
+		return nil, err
 	}
 	if err := sourceUnchanged(file, after); err != nil {
 		return nil, err
@@ -79,10 +93,18 @@ func openSource(input sourceInput) (*sourceFile, error) {
 		manifest: fileManifest{
 			Name:      filepath.Base(path),
 			Size:      after.Size(),
-			SHA256:    hex.EncodeToString(hash.Sum(nil)),
+			SHA256:    digest,
 			ChunkSize: chunkSize,
 		},
 	}, nil
+}
+
+func hashExactly(reader io.Reader, size int64) (string, error) {
+	hash := sha256.New()
+	if _, err := io.CopyN(hash, reader, size); err != nil {
+		return "", problem("io_error", "hash source: %v", err)
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func (s *sourceFile) close() error {

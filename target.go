@@ -36,6 +36,8 @@ type targetFile struct {
 	state       resumeState
 	prefix      hash.Hash
 	published   bool
+	limits      transferLimits
+	nextSpace   int64
 }
 
 const (
@@ -56,6 +58,14 @@ var (
 )
 
 func openTarget(input targetInput) (*targetFile, error) {
+	limits, err := loadTransferLimits()
+	if err != nil {
+		return nil, err
+	}
+	return openTargetWithLimits(input, limits)
+}
+
+func openTargetWithLimits(input targetInput, limits transferLimits) (*targetFile, error) {
 	directory, err := absoluteDirectory(input.Directory)
 	if err != nil {
 		return nil, err
@@ -74,6 +84,9 @@ func openTarget(input targetInput) (*targetFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := limits.checkSize(manifest.Size); err != nil {
+		return nil, err
+	}
 	dirInfo, err := os.Stat(directory)
 	if err != nil || !dirInfo.IsDir() {
 		return nil, problem("invalid_path", "destination directory is not available")
@@ -85,6 +98,7 @@ func openTarget(input targetInput) (*targetFile, error) {
 		partial:     partial,
 		sidecar:     sidecar,
 		manifest:    manifest,
+		limits:      limits,
 		state: resumeState{
 			TransferID:   input.TransferID,
 			SourceSHA256: input.SourceSHA256,
@@ -341,6 +355,9 @@ func pathExists(path string) (bool, error) {
 }
 
 func (t *targetFile) create() error {
+	if err := t.limits.checkCapacity(filepath.Dir(t.destination), t.manifest.Size); err != nil {
+		return err
+	}
 	file, err := os.OpenFile(t.partial, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return problem("partial_conflict", "create partial file: %v", err)
@@ -359,6 +376,7 @@ func (t *targetFile) create() error {
 		PrefixSHA256:   emptyDigest(),
 	}
 	t.prefix = sha256.New()
+	t.nextSpace = nextSpaceCheck(0)
 	if err := t.persistState(); err != nil {
 		_ = t.close()
 		_ = os.Remove(t.partial)
@@ -413,6 +431,11 @@ func (t *targetFile) resume() error {
 			return problem("io_error", "sync truncated partial file: %v", err)
 		}
 	}
+	if err := t.limits.checkCapacity(filepath.Dir(t.destination), t.manifest.Size-t.state.VerifiedOffset); err != nil {
+		_ = t.close()
+		return err
+	}
+	t.nextSpace = nextSpaceCheck(t.state.VerifiedOffset)
 	return nil
 }
 
@@ -556,6 +579,13 @@ func (t *targetFile) writeChunk(offset int64, payload []byte, declaredHash strin
 	actual := hex.EncodeToString(digest[:])
 	if actual != declaredHash {
 		return problem("integrity_error", "chunk sha256 mismatch at offset %d", offset)
+	}
+	end := offset + int64(len(payload))
+	if t.nextSpace == 0 || end >= t.nextSpace {
+		if err := t.limits.checkCapacity(filepath.Dir(t.destination), t.manifest.Size-offset); err != nil {
+			return err
+		}
+		t.nextSpace = nextSpaceCheck(end)
 	}
 	if _, err := t.file.Seek(offset, io.SeekStart); err != nil {
 		return problem("io_error", "seek partial file: %v", err)

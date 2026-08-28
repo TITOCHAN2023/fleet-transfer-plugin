@@ -123,9 +123,18 @@ only a structurally valid `published` receipt for that exact destination. The
 receipt is quarantined by verified inode and destination, partial, and sidecar
 paths are rechecked; any concurrent replacement fails closed and is preserved.
 
+File-size and free-space limits are local endpoint policy, not protocol fields.
+Each endpoint rejects a manifest above its configured maximum. Before creating
+or resuming a partial, and periodically while receiving, the target also
+requires enough locally available space for the remaining bytes plus its
+configured reserve. A capacity failure is sent as private peer `error`, leaves
+the last acknowledged resume checkpoint intact, and never requires a Hub or
+Fleet-core branch.
+
 Stable application and local status codes include `invalid_request`,
 `unsupported_version`, `unknown_action`, `invalid_path`, `unsafe_source`,
 `unsafe_target`, `source_changed`, `target_exists`, `partial_conflict`,
+`file_too_large`, `insufficient_space`, `invalid_configuration`,
 `protocol_error`, `integrity_error`, and `io_error`.
 
 ## Version 0.1 compatibility boundary

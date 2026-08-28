@@ -23,6 +23,7 @@ The plugin never interprets remote paths. Each path is selected and approved on 
 - The partial file and sidecar use deterministic hidden names in the destination directory and mode `0600`.
 - Existing partials and sidecars must be regular non-symlink files and match the exact transfer manifest.
 - Every received chunk is hash-checked before it is written. The fixed 32 KiB chunk size bounds memory and is not peer-negotiable.
+- Both peers enforce a local file-size ceiling (10 GiB by default). Before creating or resuming a partial, and every 64 MiB while receiving, the target requires enough free space for all remaining bytes plus its local reserve (1 GiB by default). Configuration is local process state and is never peer-controlled.
 - Resume state is bound to the exact transfer ID and source identity. Fleet also compares the target's verified-prefix hash with a hash produced from the source's original open descriptor.
 - Data is synced before the verified offset is advanced. Resume re-verifies the whole acknowledged prefix.
 - Commit re-hashes the complete file through its open descriptor and syncs it before publication. The partial pathname and descriptor must still identify that inode immediately before linking; the descriptor, partial pathname, and new destination link are checked again immediately afterward.

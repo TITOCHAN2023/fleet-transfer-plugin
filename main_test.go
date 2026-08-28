@@ -15,6 +15,12 @@ import (
 	"testing"
 )
 
+func TestMain(m *testing.M) {
+	_ = os.Unsetenv(maxBytesEnv)
+	_ = os.Setenv(minFreeBytesEnv, "0")
+	os.Exit(m.Run())
+}
+
 func TestZeroByteTransfer(t *testing.T) {
 	dir := t.TempDir()
 	sourcePath := filepath.Join(dir, "empty.txt")
@@ -40,6 +46,255 @@ func TestZeroByteTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFile(t, destination, nil)
+}
+
+func TestSourceRejectsConfiguredSizeLimitBeforeHashing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "source.bin")
+	if err := os.WriteFile(path, []byte("too large"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	limits := testTransferLimits(1, ^uint64(0))
+	_, err := openSourceWithLimits(sourceInput{Path: path, ChunkSize: transportChunk}, limits)
+	assertErrorCode(t, err, "file_too_large")
+}
+
+func TestHashExactlyDoesNotReadAppendedBytes(t *testing.T) {
+	checked := []byte("checked")
+	reader := bytes.NewReader(append(append([]byte{}, checked...), []byte("appended")...))
+	digest, err := hashExactly(reader, int64(len(checked)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(checked)
+	if digest != hex.EncodeToString(want[:]) {
+		t.Fatalf("digest = %s, want %x", digest, want)
+	}
+	if reader.Len() != len("appended") {
+		t.Fatalf("reader has %d bytes left, want %d", reader.Len(), len("appended"))
+	}
+}
+
+func TestTargetRejectsConfiguredSizeLimitWithoutPartial(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", []byte("too large"), transportChunk)
+	_, err := openTargetWithLimits(targetRequest(destination, manifest), testTransferLimits(1, ^uint64(0)))
+	assertErrorCode(t, err, "file_too_large")
+	partial, sidecar := transferPaths(destination)
+	assertMissing(t, partial)
+	assertMissing(t, sidecar)
+}
+
+func TestTargetRejectsInsufficientSpaceWithoutPartial(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", []byte("data"), transportChunk)
+	limits := testTransferLimits(defaultMaxBytes, uint64(manifest.Size)+uint64(defaultMinFree)-1)
+	_, err := openTargetWithLimits(targetRequest(destination, manifest), limits)
+	assertErrorCode(t, err, "insufficient_space")
+	partial, sidecar := transferPaths(destination)
+	assertMissing(t, partial)
+	assertMissing(t, sidecar)
+}
+
+func TestTargetAcceptsExactCapacityThreshold(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", []byte("data"), transportChunk)
+	available := uint64(manifest.Size) + uint64(defaultMinFree)
+	target, err := openTargetWithLimits(targetRequest(destination, manifest), testTransferLimits(defaultMaxBytes, available))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.close()
+}
+
+func TestTargetCapacityLookupFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", []byte("data"), transportChunk)
+	limits := transferLimits{
+		maxBytes:     defaultMaxBytes,
+		minFreeBytes: uint64(defaultMinFree),
+		diskSpace:    func(string) (uint64, error) { return 0, errors.New("unavailable") },
+	}
+	_, err := openTargetWithLimits(targetRequest(destination, manifest), limits)
+	assertErrorCode(t, err, "io_error")
+	partial, sidecar := transferPaths(destination)
+	assertMissing(t, partial)
+	assertMissing(t, sidecar)
+}
+
+func TestResumeCapacityCountsOnlyRemainingBytes(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	data := patternedBytes(transportChunk * 2)
+	manifest := manifestFor("source.bin", data, transportChunk)
+	input := targetRequest(destination, manifest)
+	first, err := openTargetWithLimits(input, testTransferLimits(defaultMaxBytes, ^uint64(0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(data[:transportChunk])
+	if err := first.writeChunk(0, data[:transportChunk], hex.EncodeToString(digest[:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.close(); err != nil {
+		t.Fatal(err)
+	}
+	remaining := manifest.Size - int64(transportChunk)
+	available := uint64(remaining) + uint64(defaultMinFree)
+	resumed, err := openTargetWithLimits(input, testTransferLimits(defaultMaxBytes, available))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.close()
+	if resumed.state.VerifiedOffset != int64(transportChunk) {
+		t.Fatalf("resume offset = %d, want %d", resumed.state.VerifiedOffset, transportChunk)
+	}
+}
+
+func TestResumeCapacityFailurePreservesCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	data := patternedBytes(transportChunk * 2)
+	manifest := manifestFor("source.bin", data, transportChunk)
+	input := targetRequest(destination, manifest)
+	first, err := openTargetWithLimits(input, testTransferLimits(defaultMaxBytes, ^uint64(0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(data[:transportChunk])
+	if err := first.writeChunk(0, data[:transportChunk], hex.EncodeToString(digest[:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.close(); err != nil {
+		t.Fatal(err)
+	}
+	partial, sidecar := transferPaths(destination)
+	beforeState, err := readState(sidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforePartial, err := os.ReadFile(partial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining := manifest.Size - beforeState.VerifiedOffset
+	available := uint64(remaining) + uint64(defaultMinFree) - 1
+	_, err = openTargetWithLimits(input, testTransferLimits(defaultMaxBytes, available))
+	assertErrorCode(t, err, "insufficient_space")
+	afterState, stateErr := readState(sidecar)
+	if stateErr != nil {
+		t.Fatal(stateErr)
+	}
+	if afterState != beforeState {
+		t.Fatalf("resume state changed: before=%+v after=%+v", beforeState, afterState)
+	}
+	afterPartial, readErr := os.ReadFile(partial)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !bytes.Equal(afterPartial, beforePartial) {
+		t.Fatal("partial changed after capacity failure")
+	}
+}
+
+func TestTargetRechecksSpaceBeforeWriting(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	data := patternedBytes(transportChunk * 2)
+	manifest := manifestFor("source.bin", data, transportChunk)
+	checks := 0
+	limits := transferLimits{
+		maxBytes:     defaultMaxBytes,
+		minFreeBytes: uint64(defaultMinFree),
+		diskSpace: func(string) (uint64, error) {
+			checks++
+			if checks == 1 {
+				return ^uint64(0), nil
+			}
+			return uint64(manifest.Size) + uint64(defaultMinFree) - 1, nil
+		},
+	}
+	target, err := openTargetWithLimits(targetRequest(destination, manifest), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.close()
+	target.nextSpace = transportChunk
+	digest := sha256.Sum256(data[:transportChunk])
+	err = target.writeChunk(0, data[:transportChunk], hex.EncodeToString(digest[:]))
+	assertErrorCode(t, err, "insufficient_space")
+	if target.state.VerifiedOffset != 0 {
+		t.Fatalf("verified offset = %d, want 0", target.state.VerifiedOffset)
+	}
+	info, statErr := target.file.Stat()
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("partial size = %d, want 0", info.Size())
+	}
+	state, stateErr := readState(target.sidecar)
+	if stateErr != nil {
+		t.Fatal(stateErr)
+	}
+	if state.VerifiedOffset != 0 {
+		t.Fatalf("persisted offset = %d, want 0", state.VerifiedOffset)
+	}
+}
+
+func TestTransferLimitEnvironmentValidation(t *testing.T) {
+	for _, value := range []string{"0", "-1", "not-a-number", "9007199254740992"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv(maxBytesEnv, value)
+			_, err := loadTransferLimits()
+			assertErrorCode(t, err, "invalid_configuration")
+		})
+	}
+}
+
+func TestTransferLimitDefaults(t *testing.T) {
+	t.Setenv(maxBytesEnv, "")
+	t.Setenv(minFreeBytesEnv, "")
+	limits, err := loadTransferLimits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limits.maxBytes != defaultMaxBytes || limits.minFreeBytes != uint64(defaultMinFree) {
+		t.Fatalf("limits = %+v", limits)
+	}
+}
+
+func TestTransferLimitAllowsZeroReserve(t *testing.T) {
+	t.Setenv(minFreeBytesEnv, "0")
+	limits, err := loadTransferLimits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limits.minFreeBytes != 0 {
+		t.Fatalf("minimum free bytes = %d, want 0", limits.minFreeBytes)
+	}
+}
+
+func TestDiskAvailableBytesSmoke(t *testing.T) {
+	available, err := diskAvailableBytes(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if available == 0 {
+		t.Fatal("available bytes must be positive")
+	}
+}
+
+func testTransferLimits(maxBytes int64, available uint64) transferLimits {
+	return transferLimits{
+		maxBytes:     maxBytes,
+		minFreeBytes: uint64(defaultMinFree),
+		diskSpace:    func(string) (uint64, error) { return available, nil },
+	}
 }
 
 func TestMultiChunkTransfer(t *testing.T) {
