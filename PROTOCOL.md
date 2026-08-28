@@ -36,7 +36,7 @@ The plugin replies with a header and exactly 123 raw bytes:
 {"v":1,"type":"chunk","offset":0,"length":123,"sha256":"..."}
 ```
 
-Fleet finishes with `{"v":1,"type":"close"}`; the plugin checks the open file descriptor again and returns `{"v":1,"type":"done"}`.
+Fleet finishes normally with `{"v":1,"type":"close"}`; the plugin checks the open file descriptor again and returns `{"v":1,"type":"done"}`. An explicit `{"v":1,"type":"cancel"}` closes the descriptor and returns `{"v":1,"type":"canceled"}`.
 
 For resume binding, Fleet asks the already-open source descriptor to hash exactly the target's verified prefix:
 
@@ -59,7 +59,7 @@ For a zero-byte file there are no `read` frames.
 Fleet passes the approved destination and the source manifest:
 
 ```json
-{"v":1,"action":"prepare_target","input":{"directory":"/absolute","name":"received.bin","manifest":{"name":"source.bin","size":123,"sha256":"...","chunk_size":32768},"transfer_id":"01J...","source":"device:source-id"}}
+{"v":1,"action":"prepare_target","input":{"directory":"/absolute","name":"received.bin","manifest":{"name":"source.bin","size":123,"sha256":"...","chunk_size":32768},"transfer_id":"01J...","source":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
 ```
 
 The plugin creates or validates a same-directory partial file and replies with the only safe resume point:
@@ -88,9 +88,23 @@ After every byte is acknowledged, Fleet sends `{"v":1,"type":"commit"}`. The plu
 
 `close` leaves the verified partial data in place and returns both its resume offset and prefix hash.
 
+An explicit cancellation is different:
+
+```json
+{"v":1,"type":"cancel"}
+```
+
+The target closes its descriptor, verifies that the partial file identity and exact sidecar still belong to this transfer, quarantines both entries in a same-directory private directory, then deletes them. It replies:
+
+```json
+{"v":1,"type":"canceled"}
+```
+
+If a path, symlink, inode, or sidecar changed, cancellation fails without deleting that entry. Killing or interrupting the process is not cancellation and intentionally preserves resume state.
+
 ## Resume state
 
-The hidden sidecar contains the destination, manifest, `transfer_id`, source binding, verified offset, and SHA-256 of the complete verified prefix. On restart the plugin:
+The hidden sidecar contains the destination, manifest, `transfer_id`, opaque `source_sha256` binding, verified offset, and SHA-256 of the complete verified prefix. The input field is named `source` for the ABI but accepts only a lowercase 64-character SHA-256 digest; a raw device ID is invalid. On restart the plugin:
 
 1. requires both the partial file and sidecar;
 2. requires an exact destination, manifest, transfer ID, and source match;

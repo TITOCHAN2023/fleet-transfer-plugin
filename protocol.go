@@ -36,7 +36,9 @@ type targetInput struct {
 	Name       string       `json:"name"`
 	Manifest   fileManifest `json:"manifest"`
 	TransferID string       `json:"transfer_id"`
-	Source     string       `json:"source"`
+	// SourceSHA256 is an opaque binding supplied by Fleet core. It must be the
+	// SHA-256 of Fleet's source identity binding, never a raw device ID.
+	SourceSHA256 string `json:"source"`
 }
 
 type fileManifest struct {

@@ -174,7 +174,7 @@ func TestResumeBindingMustMatch(t *testing.T) {
 	_, err = openTarget(differentTransfer)
 	assertErrorCode(t, err, "partial_conflict")
 	differentSource := firstInput
-	differentSource.Source = "device:different-source"
+	differentSource.SourceSHA256 = hashText("different-source-binding")
 	_, err = openTarget(differentSource)
 	assertErrorCode(t, err, "partial_conflict")
 }
@@ -207,6 +207,159 @@ func TestSourcePrefixUsesOriginalDescriptor(t *testing.T) {
 	if got != hex.EncodeToString(want[:]) {
 		t.Fatalf("prefix hash = %s, want %x", got, want)
 	}
+}
+
+func TestSourceCancelClosesDescriptor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "source.bin")
+	if err := os.WriteFile(path, patternedBytes(transportChunk), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var input bytes.Buffer
+	writeTestHeader(t, &input, requestWithInput(t, "prepare_source", sourceInput{Path: path, ChunkSize: transportChunk}))
+	writeTestHeader(t, &input, control{V: protocolVersion, Type: "cancel"})
+	var output bytes.Buffer
+	if err := runSession(&input, &output); err != nil {
+		t.Fatal(err)
+	}
+	frames := newFrameReader(&output)
+	var ready, canceled message
+	if err := frames.header(&ready); err != nil || ready.Type != "ready" {
+		t.Fatalf("source ready = %+v, err = %v", ready, err)
+	}
+	if err := frames.header(&canceled); err != nil || canceled.Type != "canceled" {
+		t.Fatalf("source cancel = %+v, err = %v", canceled, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("source descriptor remained open: %v", err)
+	}
+}
+
+func TestTargetCancelRemovesMatchedResumeState(t *testing.T) {
+	dir := t.TempDir()
+	data := patternedBytes(transportChunk * 2)
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", data, transportChunk)
+	input := targetRequest(destination, manifest)
+	partial, sidecar := transferPaths(destination)
+
+	var stream bytes.Buffer
+	writeTestHeader(t, &stream, requestWithInput(t, "prepare_target", input))
+	digest := sha256.Sum256(data[:transportChunk])
+	writeTestHeader(t, &stream, control{V: protocolVersion, Type: "chunk", Offset: 0, Length: transportChunk, SHA256: hex.EncodeToString(digest[:])})
+	if _, err := stream.Write(data[:transportChunk]); err != nil {
+		t.Fatal(err)
+	}
+	writeTestHeader(t, &stream, control{V: protocolVersion, Type: "cancel"})
+	var output bytes.Buffer
+	if err := runSession(&stream, &output); err != nil {
+		t.Fatal(err)
+	}
+	frames := newFrameReader(&output)
+	var ready, ack, canceled message
+	if err := frames.header(&ready); err != nil || ready.Type != "ready" {
+		t.Fatalf("target ready = %+v, err = %v", ready, err)
+	}
+	if err := frames.header(&ack); err != nil || ack.Type != "ack" || ack.Offset == nil || *ack.Offset != transportChunk {
+		t.Fatalf("target ack = %+v, err = %v", ack, err)
+	}
+	if err := frames.header(&canceled); err != nil || canceled.Type != "canceled" {
+		t.Fatalf("target cancel = %+v, err = %v", canceled, err)
+	}
+	assertMissing(t, partial)
+	assertMissing(t, sidecar)
+	assertMissing(t, destination)
+}
+
+func TestTargetInterruptionKeepsResumeState(t *testing.T) {
+	dir := t.TempDir()
+	data := patternedBytes(transportChunk * 2)
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", data, transportChunk)
+	input := targetRequest(destination, manifest)
+	partial, sidecar := transferPaths(destination)
+
+	var stream bytes.Buffer
+	writeTestHeader(t, &stream, requestWithInput(t, "prepare_target", input))
+	digest := sha256.Sum256(data[:transportChunk])
+	writeTestHeader(t, &stream, control{V: protocolVersion, Type: "chunk", Offset: 0, Length: transportChunk, SHA256: hex.EncodeToString(digest[:])})
+	if _, err := stream.Write(data[:transportChunk]); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := runSession(&stream, &output); err == nil {
+		t.Fatal("EOF interruption unexpectedly completed")
+	}
+	if _, err := os.Lstat(partial); err != nil {
+		t.Fatalf("interruption removed partial file: %v", err)
+	}
+	if _, err := os.Lstat(sidecar); err != nil {
+		t.Fatalf("interruption removed resume state: %v", err)
+	}
+	resumed, err := openTarget(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.close()
+	if resumed.state.VerifiedOffset != transportChunk {
+		t.Fatalf("resume offset = %d, want %d", resumed.state.VerifiedOffset, transportChunk)
+	}
+}
+
+func TestTargetRejectsRawSourceIdentity(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	input := targetRequest(destination, manifestFor("source.bin", nil, transportChunk))
+	input.SourceSHA256 = "raw-source-identity"
+	_, err := openTarget(input)
+	assertErrorCode(t, err, "invalid_request")
+	partial, sidecar := transferPaths(destination)
+	assertMissing(t, partial)
+	assertMissing(t, sidecar)
+}
+
+func TestTargetCancelRefusesPartialPathSwap(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", patternedBytes(transportChunk), transportChunk)
+	target, err := openTarget(targetRequest(destination, manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := target.partial + ".original"
+	if err := os.Rename(target.partial, original); err != nil {
+		t.Fatal(err)
+	}
+	foreign := []byte("do not delete")
+	if err := os.WriteFile(target.partial, foreign, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertErrorCode(t, target.cancel(), "unsafe_target")
+	assertFile(t, target.partial, foreign)
+}
+
+func TestTargetCancelRefusesSidecarSymlinkSwap(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", patternedBytes(transportChunk), transportChunk)
+	target, err := openTarget(targetRequest(destination, manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.close()
+	victim := filepath.Join(dir, "victim.txt")
+	victimData := []byte("keep me")
+	if err := os.WriteFile(victim, victimData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(target.sidecar); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, target.sidecar); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	assertErrorCode(t, target.cancel(), "unsafe_target")
+	assertFile(t, victim, victimData)
 }
 
 func TestExistingTargetIsNeverOverwritten(t *testing.T) {
@@ -432,12 +585,17 @@ func manifestFor(name string, data []byte, chunkSize int) fileManifest {
 
 func targetRequest(destination string, manifest fileManifest) targetInput {
 	return targetInput{
-		Directory:  filepath.Dir(destination),
-		Name:       filepath.Base(destination),
-		Manifest:   manifest,
-		TransferID: "test-transfer-1",
-		Source:     "device:test-source",
+		Directory:    filepath.Dir(destination),
+		Name:         filepath.Base(destination),
+		Manifest:     manifest,
+		TransferID:   "test-transfer-1",
+		SourceSHA256: hashText("test-source-binding"),
 	}
+}
+
+func hashText(value string) string {
+	digest := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(digest[:])
 }
 
 func assertErrorCode(t *testing.T, err error, code string) {
@@ -459,6 +617,13 @@ func assertFile(t *testing.T, path string, want []byte) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("file content mismatch: got %d bytes, want %d", len(got), len(want))
+	}
+}
+
+func assertMissing(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s still exists or cannot be inspected: %v", path, err)
 	}
 }
 

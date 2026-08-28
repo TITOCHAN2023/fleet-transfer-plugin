@@ -198,6 +198,11 @@ func serveSource(reader *frameReader, writer *frameWriter, input sourceInput) er
 				return err
 			}
 			return writer.header(message{V: protocolVersion, Type: "done"})
+		case "cancel":
+			if err := source.close(); err != nil {
+				return problem("io_error", "close canceled source: %v", err)
+			}
+			return writer.header(message{V: protocolVersion, Type: "canceled"})
 		default:
 			return problem("protocol_error", "source does not accept %q", ctl.Type)
 		}

@@ -21,7 +21,7 @@ type resumeState struct {
 	SHA256         string `json:"sha256"`
 	ChunkSize      int    `json:"chunk_size"`
 	TransferID     string `json:"transfer_id"`
-	Source         string `json:"source"`
+	SourceSHA256   string `json:"source_sha256"`
 	VerifiedOffset int64  `json:"verified_offset"`
 	PrefixSHA256   string `json:"prefix_sha256"`
 }
@@ -47,8 +47,8 @@ func openTarget(input targetInput) (*targetFile, error) {
 	if err := validateBinding("transfer_id", input.TransferID, 128); err != nil {
 		return nil, err
 	}
-	if err := validateBinding("source", input.Source, 256); err != nil {
-		return nil, err
+	if !validHash(input.SourceSHA256) {
+		return nil, problem("invalid_request", "source must be an opaque lowercase SHA-256 binding")
 	}
 	destination := filepath.Join(directory, input.Name)
 	manifest, err := validateManifest(input.Manifest)
@@ -70,8 +70,8 @@ func openTarget(input targetInput) (*targetFile, error) {
 		sidecar:     sidecar,
 		manifest:    manifest,
 		state: resumeState{
-			TransferID: input.TransferID,
-			Source:     input.Source,
+			TransferID:   input.TransferID,
+			SourceSHA256: input.SourceSHA256,
 		},
 	}
 	partExists, err := pathExists(partial)
@@ -166,7 +166,7 @@ func (t *targetFile) create() error {
 		SHA256:         t.manifest.SHA256,
 		ChunkSize:      t.manifest.ChunkSize,
 		TransferID:     t.state.TransferID,
-		Source:         t.state.Source,
+		SourceSHA256:   t.state.SourceSHA256,
 		VerifiedOffset: 0,
 		PrefixSHA256:   emptyDigest(),
 	}
@@ -184,7 +184,7 @@ func (t *targetFile) resume() error {
 	if err != nil {
 		return err
 	}
-	if state.V != protocolVersion || state.Destination != t.destination || state.Size != t.manifest.Size || state.SHA256 != t.manifest.SHA256 || state.ChunkSize != t.manifest.ChunkSize || state.TransferID != t.state.TransferID || state.Source != t.state.Source {
+	if state.V != protocolVersion || state.Destination != t.destination || state.Size != t.manifest.Size || state.SHA256 != t.manifest.SHA256 || state.ChunkSize != t.manifest.ChunkSize || state.TransferID != t.state.TransferID || state.SourceSHA256 != t.state.SourceSHA256 {
 		return problem("partial_conflict", "resume state does not match this transfer")
 	}
 	if state.VerifiedOffset < 0 || state.VerifiedOffset > state.Size || (state.VerifiedOffset != state.Size && state.VerifiedOffset%int64(state.ChunkSize) != 0) || !validHash(state.PrefixSHA256) {
@@ -326,6 +326,106 @@ func (t *targetFile) commit() error {
 	return nil
 }
 
+func (t *targetFile) cancel() error {
+	if t.file == nil {
+		return problem("io_error", "target file is not open")
+	}
+	partialInfo, err := t.file.Stat()
+	if err != nil {
+		return problem("io_error", "stat canceled partial file: %v", err)
+	}
+	if err := t.close(); err != nil {
+		return problem("io_error", "close canceled partial file: %v", err)
+	}
+
+	stateFile, err := openRegular(t.sidecar, os.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	stateInfo, err := stateFile.Stat()
+	if err != nil {
+		_ = stateFile.Close()
+		return problem("io_error", "stat canceled resume state: %v", err)
+	}
+	if stateInfo.Size() > maxHeader {
+		_ = stateFile.Close()
+		return problem("partial_conflict", "resume state exceeds %d bytes", maxHeader)
+	}
+	state, decodeErr := decodeState(stateFile)
+	closeErr := stateFile.Close()
+	if decodeErr != nil {
+		return decodeErr
+	}
+	if closeErr != nil {
+		return problem("io_error", "close canceled resume state: %v", closeErr)
+	}
+	if state != t.state {
+		return problem("partial_conflict", "resume state changed before cancel")
+	}
+
+	directory := filepath.Dir(t.destination)
+	quarantine, err := os.MkdirTemp(directory, ".fleet-transfer-cancel-*")
+	if err != nil {
+		return problem("io_error", "create cancel quarantine: %v", err)
+	}
+	if err := os.Chmod(quarantine, 0o700); err != nil {
+		_ = os.Remove(quarantine)
+		return problem("io_error", "protect cancel quarantine: %v", err)
+	}
+	defer os.Remove(quarantine)
+
+	partialQuarantine := filepath.Join(quarantine, "partial")
+	stateQuarantine := filepath.Join(quarantine, "state")
+	if err := moveVerified(t.partial, partialQuarantine, partialInfo); err != nil {
+		return err
+	}
+	if err := moveVerified(t.sidecar, stateQuarantine, stateInfo); err != nil {
+		_ = restoreVerified(partialQuarantine, t.partial, partialInfo)
+		return err
+	}
+	if err := os.Remove(partialQuarantine); err != nil {
+		return problem("io_error", "delete canceled partial file: %v", err)
+	}
+	if err := os.Remove(stateQuarantine); err != nil {
+		return problem("io_error", "delete canceled resume state: %v", err)
+	}
+	_ = syncDirectory(directory)
+	return nil
+}
+
+func moveVerified(source, target string, expected os.FileInfo) error {
+	current, err := os.Lstat(source)
+	if err != nil {
+		return problem("unsafe_target", "inspect cancel path %s: %v", filepath.Base(source), err)
+	}
+	if current.Mode()&os.ModeSymlink != 0 || !current.Mode().IsRegular() || !os.SameFile(expected, current) {
+		return problem("unsafe_target", "cancel path %s changed before deletion", filepath.Base(source))
+	}
+	if err := os.Rename(source, target); err != nil {
+		return problem("io_error", "quarantine %s: %v", filepath.Base(source), err)
+	}
+	moved, err := os.Lstat(target)
+	if err != nil || moved.Mode()&os.ModeSymlink != 0 || !moved.Mode().IsRegular() || !os.SameFile(expected, moved) {
+		_ = restoreVerified(target, source, expected)
+		return problem("unsafe_target", "cancel path %s changed while being quarantined", filepath.Base(source))
+	}
+	return nil
+}
+
+func restoreVerified(source, target string, expected os.FileInfo) error {
+	current, err := os.Lstat(source)
+	if err != nil || current.Mode()&os.ModeSymlink != 0 || !current.Mode().IsRegular() || !os.SameFile(expected, current) {
+		return problem("unsafe_target", "refusing to restore an unverified cancel path")
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return problem("unsafe_target", "refusing to replace a path while restoring cancel state")
+		}
+		return problem("unsafe_target", "inspect cancel restore path: %v", err)
+	}
+	return os.Rename(source, target)
+}
+
 func (t *targetFile) persistState() error {
 	encoded, err := json.Marshal(t.state)
 	if err != nil {
@@ -378,6 +478,10 @@ func readState(path string) (resumeState, error) {
 	if info.Size() > maxHeader {
 		return resumeState{}, problem("partial_conflict", "resume state exceeds %d bytes", maxHeader)
 	}
+	return decodeState(file)
+}
+
+func decodeState(file *os.File) (resumeState, error) {
 	var state resumeState
 	decoder := json.NewDecoder(io.LimitReader(file, maxHeader))
 	decoder.DisallowUnknownFields()
@@ -521,6 +625,11 @@ func serveTarget(reader *frameReader, writer *frameWriter, input targetInput) er
 			return writer.header(message{V: protocolVersion, Type: "complete", Path: target.destination})
 		case "close":
 			return writer.header(message{V: protocolVersion, Type: "done", ResumeOffset: offset(target.state.VerifiedOffset), PrefixSHA256: target.state.PrefixSHA256})
+		case "cancel":
+			if err := target.cancel(); err != nil {
+				return err
+			}
+			return writer.header(message{V: protocolVersion, Type: "canceled"})
 		default:
 			return problem("protocol_error", "target does not accept %q", ctl.Type)
 		}

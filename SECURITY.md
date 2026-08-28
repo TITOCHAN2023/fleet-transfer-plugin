@@ -4,6 +4,8 @@
 
 This binary is a narrow file-system adapter. It trusts Fleet core to authenticate the account and peers, obtain fresh scoped signaling credentials, establish an encrypted transport, and show an explicit approval dialog on **both** devices. The plugin manifest marks both `prepare_source` and `prepare_target` as `approval_actions`; a host must not downgrade them because its general command permit is `allow`.
 
+Fleet core must domain-separate and SHA-256 hash its source identity binding before invoking `prepare_target`. The ABI field is named `source`, but the plugin accepts only a lowercase SHA-256 digest and persists it as `source_sha256`. Raw device IDs, account IDs, and credentials are never stored.
+
 The plugin never interprets remote paths. Each path is selected and approved on the device where it is used.
 
 ## Source safety
@@ -23,6 +25,7 @@ The plugin never interprets remote paths. Each path is selected and approved on 
 - Data is synced before the verified offset is advanced. Resume re-verifies the whole acknowledged prefix.
 - Commit re-hashes the complete file and syncs it before publication.
 - Publication uses a same-directory hard link followed by unlink. This provides atomic visibility and no-clobber behavior without the overwrite semantics of portable `rename`. If the file system does not support hard links, commit fails safely and leaves resumable state.
+- Explicit cancellation closes the partial descriptor, validates the exact sidecar, checks inode identity before and after moving both files into a private same-directory quarantine, and deletes only the verified quarantined entries. A path swap or symlink causes safe failure. Ordinary interruption does not run this deletion path.
 
 The plugin does not resolve or forbid symlinks in ancestor directories because legitimate absolute paths commonly contain them (for example `/var` on macOS). Fleet must display the cleaned absolute path exactly as passed to the plugin.
 
@@ -31,7 +34,7 @@ The plugin does not resolve or forbid symlinks in ancestor directories because l
 - No directories, recursive walking, archives, sparse-file preservation, extended attributes, ACL copying, or executable-bit preservation.
 - No overwrite flag.
 - No HTTP, WebSocket, Worker, Durable Object, TURN, or other fallback relay.
-- No credentials, device IDs, account IDs, or peer identities stored in sidecars.
+- No credentials, raw device IDs, account IDs, or raw peer identities stored in sidecars. Only the opaque `source_sha256` binding is retained.
 - No promise that direct P2P connectivity exists through every NAT. Transport failure must be reported, not silently relayed.
 
 ## Reporting

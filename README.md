@@ -15,6 +15,7 @@ The plugin deliberately does **not** implement a relay and does not send file by
 - Resume only from a verified chunk boundary; modified partial data is rejected.
 - Existing destinations and destination symlinks are never overwritten.
 - Final `fsync` followed by an atomic, no-clobber publish on file systems that support hard links.
+- Explicit `cancel` removes only resume files whose identity and sidecar binding still match; process interruption keeps resumable data.
 
 ## Fleet integration
 
@@ -22,6 +23,8 @@ Both actions must always require explicit approval on the device, even when the 
 
 - `prepare_source`: show the source path, peer, size, and full SHA-256 before transfer.
 - `prepare_target`: show the local directory/name, peer, size, and no-overwrite policy before transfer.
+
+Fleet core passes `source` as an opaque, lowercase SHA-256 binding. It must never pass a raw device or account identifier; the sidecar stores only that digest.
 
 The process speaks [`fleet.plugin.stream.v1`](PROTOCOL.md) over stdin/stdout. Stdout is a framed stream, not the legacy one-request/one-response plugin ABI.
 
