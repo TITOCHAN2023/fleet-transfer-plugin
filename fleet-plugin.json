@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "fleet.transfer",
+  "name": "Fleet Transfer",
+  "version": "0.1.0",
+  "protocol": "fleet.plugin.stream.v1",
+  "actions": ["prepare_source", "prepare_target"],
+  "approval_actions": ["prepare_source", "prepare_target"]
+}
