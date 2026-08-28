@@ -3,14 +3,15 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -216,18 +217,26 @@ func TestSourceCancelClosesDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	var input bytes.Buffer
-	writeTestHeader(t, &input, requestWithInput(t, "prepare_source", sourceInput{Path: path, ChunkSize: transportChunk}))
-	writeTestHeader(t, &input, control{V: protocolVersion, Type: "cancel"})
+	writeTestControl(t, &input, openWithInput(t, "prepare_source", sourceInput{Path: path, ChunkSize: transportChunk}))
+	writeTestControl(t, &input, localMessage{V: int(peerABIVersion), Type: "cancel"})
 	var output bytes.Buffer
 	if err := runSession(&input, &output); err != nil {
 		t.Fatal(err)
 	}
 	frames := newFrameReader(&output)
-	var ready, canceled message
-	if err := frames.header(&ready); err != nil || ready.Type != "ready" {
+	var ready, canceled localMessage
+	if err := frames.control(&ready); err != nil || ready.Status != "ready" {
 		t.Fatalf("source ready = %+v, err = %v", ready, err)
 	}
-	if err := frames.header(&canceled); err != nil || canceled.Type != "canceled" {
+	manifest, err := frames.next()
+	if err != nil || manifest.kind != frameKindData {
+		t.Fatalf("source manifest frame = %+v, err = %v", manifest, err)
+	}
+	cancelPeer, err := frames.next()
+	if err != nil || cancelPeer.kind != frameKindData {
+		t.Fatalf("source cancel peer frame = %+v, err = %v", cancelPeer, err)
+	}
+	if err := frames.control(&canceled); err != nil || canceled.Status != "canceled" {
 		t.Fatalf("source cancel = %+v, err = %v", canceled, err)
 	}
 	if err := os.Remove(path); err != nil {
@@ -244,26 +253,27 @@ func TestTargetCancelRemovesMatchedResumeState(t *testing.T) {
 	partial, sidecar := transferPaths(destination)
 
 	var stream bytes.Buffer
-	writeTestHeader(t, &stream, requestWithInput(t, "prepare_target", input))
-	digest := sha256.Sum256(data[:transportChunk])
-	writeTestHeader(t, &stream, control{V: protocolVersion, Type: "chunk", Offset: 0, Length: transportChunk, SHA256: hex.EncodeToString(digest[:])})
-	if _, err := stream.Write(data[:transportChunk]); err != nil {
-		t.Fatal(err)
-	}
-	writeTestHeader(t, &stream, control{V: protocolVersion, Type: "cancel"})
+	writeTestControl(t, &stream, openWithInput(t, "prepare_target", targetOpenFromInput(input)))
+	writeTestPeer(t, &stream, peerMessage{V: protocolVersion, Type: "manifest", Manifest: &manifest})
+	writeTestControl(t, &stream, localMessage{V: int(peerABIVersion), Type: "cancel"})
 	var output bytes.Buffer
 	if err := runSession(&stream, &output); err != nil {
 		t.Fatal(err)
 	}
 	frames := newFrameReader(&output)
-	var ready, ack, canceled message
-	if err := frames.header(&ready); err != nil || ready.Type != "ready" {
+	var ready, canceled localMessage
+	if err := frames.control(&ready); err != nil || ready.Status != "ready" {
 		t.Fatalf("target ready = %+v, err = %v", ready, err)
 	}
-	if err := frames.header(&ack); err != nil || ack.Type != "ack" || ack.Offset == nil || *ack.Offset != transportChunk {
-		t.Fatalf("target ack = %+v, err = %v", ack, err)
+	resume, err := frames.next()
+	if err != nil || resume.kind != frameKindData {
+		t.Fatalf("target resume = %+v, err = %v", resume, err)
 	}
-	if err := frames.header(&canceled); err != nil || canceled.Type != "canceled" {
+	cancelPeer, err := frames.next()
+	if err != nil || cancelPeer.kind != frameKindData {
+		t.Fatalf("target cancel peer = %+v, err = %v", cancelPeer, err)
+	}
+	if err := frames.control(&canceled); err != nil || canceled.Status != "canceled" {
 		t.Fatalf("target cancel = %+v, err = %v", canceled, err)
 	}
 	assertMissing(t, partial)
@@ -280,12 +290,11 @@ func TestTargetInterruptionKeepsResumeState(t *testing.T) {
 	partial, sidecar := transferPaths(destination)
 
 	var stream bytes.Buffer
-	writeTestHeader(t, &stream, requestWithInput(t, "prepare_target", input))
+	writeTestControl(t, &stream, openWithInput(t, "prepare_target", targetOpenFromInput(input)))
+	writeTestPeer(t, &stream, peerMessage{V: protocolVersion, Type: "manifest", Manifest: &manifest})
 	digest := sha256.Sum256(data[:transportChunk])
-	writeTestHeader(t, &stream, control{V: protocolVersion, Type: "chunk", Offset: 0, Length: transportChunk, SHA256: hex.EncodeToString(digest[:])})
-	if _, err := stream.Write(data[:transportChunk]); err != nil {
-		t.Fatal(err)
-	}
+	writeTestPeer(t, &stream, peerMessage{V: protocolVersion, Type: "chunk", Offset: offset(0), Length: transportChunk, SHA256: hex.EncodeToString(digest[:])})
+	writeTestData(t, &stream, data[:transportChunk])
 	var output bytes.Buffer
 	if err := runSession(&stream, &output); err == nil {
 		t.Fatal("EOF interruption unexpectedly completed")
@@ -406,7 +415,7 @@ func TestSymlinksAreRejected(t *testing.T) {
 	assertErrorCode(t, err, "unsafe_target")
 }
 
-func TestStreamingStdioABI(t *testing.T) {
+func TestPeerStdioABITransfersOpaqueData(t *testing.T) {
 	dir := t.TempDir()
 	data := patternedBytes(transportChunk*2 + 73)
 	sourcePath := filepath.Join(dir, "source.bin")
@@ -415,78 +424,88 @@ func TestStreamingStdioABI(t *testing.T) {
 	}
 
 	var sourceInputBytes bytes.Buffer
-	writeTestHeader(t, &sourceInputBytes, requestWithInput(t, "prepare_source", sourceInput{Path: sourcePath, ChunkSize: transportChunk}))
-	writeTestHeader(t, &sourceInputBytes, control{V: protocolVersion, Type: "prefix", Offset: 0})
+	writeTestControl(t, &sourceInputBytes, openWithInput(t, "prepare_source", sourceInput{Path: sourcePath, ChunkSize: transportChunk}))
+	writeTestPeer(t, &sourceInputBytes, peerMessage{V: protocolVersion, Type: "resume", ResumeOffset: offset(0), PrefixSHA256: emptyDigest()})
 	for offset := 0; offset < len(data); offset += transportChunk {
 		length := transportChunk
 		if len(data)-offset < length {
 			length = len(data) - offset
 		}
-		writeTestHeader(t, &sourceInputBytes, control{V: protocolVersion, Type: "read", Offset: int64(offset), Length: length})
+		writeTestPeer(t, &sourceInputBytes, peerMessage{V: protocolVersion, Type: "ack", Offset: offsetPtr(int64(offset + length))})
 	}
-	writeTestHeader(t, &sourceInputBytes, control{V: protocolVersion, Type: "close"})
+	writeTestPeer(t, &sourceInputBytes, peerMessage{V: protocolVersion, Type: "complete"})
 	var sourceOutput bytes.Buffer
 	if err := runSession(&sourceInputBytes, &sourceOutput); err != nil {
 		t.Fatal(err)
 	}
 
 	sourceFrames := newFrameReader(&sourceOutput)
-	var ready message
-	if err := sourceFrames.header(&ready); err != nil {
+	var ready localMessage
+	if err := sourceFrames.control(&ready); err != nil {
 		t.Fatal(err)
 	}
-	if ready.Type != "ready" || ready.Manifest == nil {
+	if ready.Type != "status" || ready.Status != "ready" {
 		t.Fatalf("unexpected source ready frame: %+v", ready)
 	}
 	var targetInputBytes bytes.Buffer
 	destination := filepath.Join(dir, "received.bin")
-	var sourcePrefix message
-	if err := sourceFrames.header(&sourcePrefix); err != nil {
-		t.Fatal(err)
+	target := targetRequest(destination, manifestFor("source.bin", data, transportChunk))
+	writeTestControl(t, &targetInputBytes, openWithInput(t, "prepare_target", targetOpenFromInput(target)))
+	manifestFrame, err := sourceFrames.next()
+	if err != nil || manifestFrame.kind != frameKindData {
+		t.Fatalf("manifest frame = %+v, err = %v", manifestFrame, err)
 	}
-	if sourcePrefix.Type != "prefix" || sourcePrefix.Offset == nil || *sourcePrefix.Offset != 0 || sourcePrefix.SHA256 != emptyDigest() {
-		t.Fatalf("unexpected source prefix frame: %+v", sourcePrefix)
-	}
-	writeTestHeader(t, &targetInputBytes, requestWithInput(t, "prepare_target", targetRequest(destination, *ready.Manifest)))
+	writeTestFrame(t, &targetInputBytes, manifestFrame)
 	for offset := 0; offset < len(data); offset += transportChunk {
-		var chunk message
-		if err := sourceFrames.header(&chunk); err != nil {
-			t.Fatal(err)
+		metadata, err := sourceFrames.next()
+		if err != nil || metadata.kind != frameKindData {
+			t.Fatalf("chunk metadata frame = %+v, err = %v", metadata, err)
 		}
-		payload := make([]byte, chunk.Length)
-		if err := sourceFrames.bytes(payload); err != nil {
-			t.Fatal(err)
+		payload, err := sourceFrames.next()
+		if err != nil || payload.kind != frameKindData || len(payload.payload) > maxDataFrame {
+			t.Fatalf("chunk DATA frame = %+v, err = %v", payload, err)
 		}
-		if chunk.Offset == nil {
-			t.Fatal("chunk frame omitted offset")
-		}
-		writeTestHeader(t, &targetInputBytes, control{V: protocolVersion, Type: "chunk", Offset: *chunk.Offset, Length: chunk.Length, SHA256: chunk.SHA256})
-		if _, err := targetInputBytes.Write(payload); err != nil {
-			t.Fatal(err)
-		}
+		writeTestFrame(t, &targetInputBytes, metadata)
+		writeTestFrame(t, &targetInputBytes, payload)
 	}
-	var done message
-	if err := sourceFrames.header(&done); err != nil || done.Type != "done" {
-		t.Fatalf("source done frame = %+v, err = %v", done, err)
+	commit, err := sourceFrames.next()
+	if err != nil || commit.kind != frameKindData {
+		t.Fatalf("commit frame = %+v, err = %v", commit, err)
 	}
-	writeTestHeader(t, &targetInputBytes, control{V: protocolVersion, Type: "commit"})
+	writeTestFrame(t, &targetInputBytes, commit)
+	var sourceComplete localMessage
+	if err := sourceFrames.control(&sourceComplete); err != nil || sourceComplete.Status != "complete" {
+		t.Fatalf("source complete = %+v, err = %v", sourceComplete, err)
+	}
 
 	var targetOutput bytes.Buffer
 	if err := runSession(&targetInputBytes, &targetOutput); err != nil {
 		t.Fatal(err)
 	}
 	targetFrames := newFrameReader(&targetOutput)
-	var targetReady message
-	if err := targetFrames.header(&targetReady); err != nil {
+	var targetReady localMessage
+	if err := targetFrames.control(&targetReady); err != nil {
 		t.Fatal(err)
 	}
-	if targetReady.Type != "ready" || targetReady.ResumeOffset == nil || *targetReady.ResumeOffset != 0 || targetReady.PrefixSHA256 != emptyDigest() {
+	if targetReady.Status != "ready" {
 		t.Fatalf("unexpected target ready frame: %+v", targetReady)
+	}
+	resumeFrame, err := targetFrames.next()
+	if err != nil || resumeFrame.kind != frameKindData {
+		t.Fatalf("target resume frame = %+v, err = %v", resumeFrame, err)
+	}
+	var resume peerMessage
+	if err := decodeStrict(resumeFrame.payload, &resume, "resume"); err != nil || resume.Type != "resume" || resume.ResumeOffset == nil || *resume.ResumeOffset != 0 || resume.PrefixSHA256 != emptyDigest() {
+		t.Fatalf("target resume = %+v, err = %v", resume, err)
 	}
 	wantOffset := int64(0)
 	for wantOffset < int64(len(data)) {
-		var ack message
-		if err := targetFrames.header(&ack); err != nil {
+		ackFrame, err := targetFrames.next()
+		if err != nil || ackFrame.kind != frameKindData {
+			t.Fatalf("target ack frame = %+v, err = %v", ackFrame, err)
+		}
+		var ack peerMessage
+		if err := decodeStrict(ackFrame.payload, &ack, "ack"); err != nil {
 			t.Fatal(err)
 		}
 		step := int64(transportChunk)
@@ -498,24 +517,117 @@ func TestStreamingStdioABI(t *testing.T) {
 			t.Fatalf("unexpected target ack frame: %+v, want offset %d", ack, wantOffset)
 		}
 	}
-	var complete message
-	if err := targetFrames.header(&complete); err != nil {
-		t.Fatal(err)
+	completeFrame, err := targetFrames.next()
+	if err != nil || completeFrame.kind != frameKindData {
+		t.Fatalf("target complete peer frame = %+v, err = %v", completeFrame, err)
 	}
-	if complete.Type != "complete" || complete.Path != destination {
-		t.Fatalf("unexpected target complete frame: %+v", complete)
+	var complete peerMessage
+	if err := decodeStrict(completeFrame.payload, &complete, "complete"); err != nil || complete.Type != "complete" {
+		t.Fatalf("unexpected target complete frame: %+v, err = %v", complete, err)
+	}
+	var targetComplete localMessage
+	if err := targetFrames.control(&targetComplete); err != nil || targetComplete.Status != "complete" {
+		t.Fatalf("unexpected target local completion: %+v, err = %v", targetComplete, err)
 	}
 	assertFile(t, destination, data)
 }
 
-func TestManifestDeclaresStreamingAndApproval(t *testing.T) {
+func TestManifestDeclaresPeerRuntimeAndBothOnceApproval(t *testing.T) {
 	got := manifest()
-	if got["id"] != "fleet.transfer" || got["protocol"] != protocolName {
+	if got["schema_version"] != 1 || got["id"] != "fleet.transfer" || got["protocol"] != protocolName || got["runtime"] != "peer" {
 		t.Fatalf("unexpected manifest: %#v", got)
 	}
 	actions, ok := got["approval_actions"].([]string)
 	if !ok || len(actions) != 2 || actions[0] != "prepare_source" || actions[1] != "prepare_target" {
 		t.Fatalf("approval actions = %#v", got["approval_actions"])
+	}
+	protocols, ok := got["peer_protocols"].([]any)
+	if !ok || len(protocols) != 1 {
+		t.Fatalf("peer protocols = %#v", got["peer_protocols"])
+	}
+	protocol, ok := protocols[0].(map[string]any)
+	if !ok || protocol["id"] != "fleet.transfer.v2" || protocol["abi"] != protocolName || protocol["transport"] != "direct_ordered" || protocol["approval"] != "both_once" {
+		t.Fatalf("peer protocol = %#v", protocols[0])
+	}
+	raw, err := os.ReadFile("fleet-plugin.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fileManifest map[string]any
+	if err := json.Unmarshal(raw, &fileManifest); err != nil {
+		t.Fatal(err)
+	}
+	if fileManifest["schema_version"] != float64(1) || fileManifest["version"] != version || fileManifest["runtime"] != "peer" {
+		t.Fatalf("fleet-plugin.json = %#v", fileManifest)
+	}
+}
+
+func TestFLPPFrameLimitsAndHeaderValidation(t *testing.T) {
+	var output bytes.Buffer
+	writer := newFrameWriter(&output)
+	if err := writer.data(make([]byte, maxDataFrame)); err != nil {
+		t.Fatal(err)
+	}
+	assertErrorCode(t, writer.data(make([]byte, maxDataFrame+1)), "frame_too_large")
+	assertErrorCode(t, writer.control(map[string]string{"value": string(make([]byte, maxControlFrame))}), "frame_too_large")
+
+	encoded := output.Bytes()
+	encoded[6] = 1
+	_, err := newFrameReader(bytes.NewReader(encoded)).next()
+	assertErrorCode(t, err, "protocol_error")
+
+	var oversized [frameHeaderSize]byte
+	copy(oversized[:4], frameMagic[:])
+	oversized[4] = peerABIVersion
+	oversized[5] = frameKindData
+	binary.BigEndian.PutUint32(oversized[8:12], maxDataFrame+1)
+	_, err = newFrameReader(bytes.NewReader(oversized[:])).next()
+	assertErrorCode(t, err, "frame_too_large")
+}
+
+func TestLocalErrorStatusMatchesGenericPeerABI(t *testing.T) {
+	var input, output bytes.Buffer
+	writeTestControl(t, &input, openWithInput(t, "unknown", map[string]any{}))
+	if err := runSession(&input, &output); err == nil {
+		t.Fatal("unknown action unexpectedly succeeded")
+	}
+	var status struct {
+		V      int    `json:"v"`
+		Type   string `json:"type"`
+		Status string `json:"status"`
+		Code   string `json:"code"`
+		Error  string `json:"error"`
+	}
+	if err := newFrameReader(&output).control(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status.V != 1 || status.Type != "status" || status.Status != "error" || status.Code != "unknown_action" || status.Error == "" {
+		t.Fatalf("error status = %#v", status)
+	}
+}
+
+func TestOpenPeerContextRejectsUnknownFields(t *testing.T) {
+	var input, output bytes.Buffer
+	writeTestControl(t, &input, map[string]any{
+		"v":      int(peerABIVersion),
+		"type":   "open",
+		"action": "prepare_source",
+		"input":  map[string]any{"path": "/unused"},
+		"peer": map[string]any{
+			"kind":       "device",
+			"id":         "peer-test",
+			"unexpected": true,
+		},
+	})
+	if err := runSession(&input, &output); err == nil {
+		t.Fatal("open with an unknown peer field unexpectedly succeeded")
+	}
+	var status localMessage
+	if err := newFrameReader(&output).control(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Status != "error" || status.Code != "invalid_request" || !strings.Contains(status.Error, "unknown field") {
+		t.Fatalf("error status = %#v", status)
 	}
 }
 
@@ -627,22 +739,53 @@ func assertMissing(t *testing.T, path string) {
 	}
 }
 
-func requestWithInput(t *testing.T, action string, input any) request {
+func openWithInput(t *testing.T, action string, input any) localMessage {
 	t.Helper()
 	raw, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return request{V: protocolVersion, Action: action, Input: raw}
+	return localMessage{
+		V: int(peerABIVersion), Type: "open", Action: action, Input: raw,
+		Peer: &peerContext{Kind: "device", ID: "peer-test", Name: "Peer"},
+	}
 }
 
-func writeTestHeader(t *testing.T, w io.Writer, value any) {
+func writeTestControl(t *testing.T, w io.Writer, value any) {
 	t.Helper()
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fmt.Fprintf(w, "%s\n", encoded); err != nil {
+	if err := newFrameWriter(w).control(value); err != nil {
 		t.Fatal(err)
 	}
 }
+
+func writeTestPeer(t *testing.T, w io.Writer, value peerMessage) {
+	t.Helper()
+	if err := newFrameWriter(w).peer(value); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeTestData(t *testing.T, w io.Writer, value []byte) {
+	t.Helper()
+	if err := newFrameWriter(w).data(value); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeTestFrame(t *testing.T, w io.Writer, value frame) {
+	t.Helper()
+	if err := newFrameWriter(w).frame(value.kind, value.payload); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func targetOpenFromInput(input targetInput) targetOpenInput {
+	return targetOpenInput{
+		Directory:    input.Directory,
+		Name:         input.Name,
+		TransferID:   input.TransferID,
+		SourceSHA256: input.SourceSHA256,
+	}
+}
+
+func offsetPtr(value int64) *int64 { return &value }

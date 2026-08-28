@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$Dist = Join-Path $Root "dist"
+$Dist = if ($env:FLEET_PLUGIN_DIST) { $env:FLEET_PLUGIN_DIST } else { Join-Path $Root "dist" }
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 
 $Targets = @(
@@ -21,7 +21,7 @@ try {
     $env:CGO_ENABLED = "0"
     $Suffix = if ($env:GOOS -eq "windows") { ".exe" } else { "" }
     $Output = Join-Path $Dist "fleet-transfer-plugin-$($env:GOOS)-$($env:GOARCH)$Suffix"
-    go build -trimpath -ldflags "-s -w" -o $Output $Root
+    go build -trimpath -buildvcs=false -ldflags "-s -w" -o $Output $Root
     if ($LASTEXITCODE -ne 0) { throw "go build failed for $($env:GOOS)/$($env:GOARCH)" }
     $Artifacts += $Output
   }

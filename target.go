@@ -160,7 +160,7 @@ func (t *targetFile) create() error {
 	}
 	t.file = file
 	t.state = resumeState{
-		V:              protocolVersion,
+		V:              resumeStateVersion,
 		Destination:    t.destination,
 		Size:           t.manifest.Size,
 		SHA256:         t.manifest.SHA256,
@@ -184,7 +184,7 @@ func (t *targetFile) resume() error {
 	if err != nil {
 		return err
 	}
-	if state.V != protocolVersion || state.Destination != t.destination || state.Size != t.manifest.Size || state.SHA256 != t.manifest.SHA256 || state.ChunkSize != t.manifest.ChunkSize || state.TransferID != t.state.TransferID || state.SourceSHA256 != t.state.SourceSHA256 {
+	if state.V != resumeStateVersion || state.Destination != t.destination || state.Size != t.manifest.Size || state.SHA256 != t.manifest.SHA256 || state.ChunkSize != t.manifest.ChunkSize || state.TransferID != t.state.TransferID || state.SourceSHA256 != t.state.SourceSHA256 {
 		return problem("partial_conflict", "resume state does not match this transfer")
 	}
 	if state.VerifiedOffset < 0 || state.VerifiedOffset > state.Size || (state.VerifiedOffset != state.Size && state.VerifiedOffset%int64(state.ChunkSize) != 0) || !validHash(state.PrefixSHA256) {
@@ -586,52 +586,124 @@ func syncDirectory(path string) error {
 	return dir.Sync()
 }
 
-func serveTarget(reader *frameReader, writer *frameWriter, input targetInput) error {
-	target, err := openTarget(input)
+func serveTarget(reader *frameReader, writer *frameWriter, input targetOpenInput) error {
+	if err := writeStatus(writer, "ready", map[string]any{"role": "target"}); err != nil {
+		return err
+	}
+	manifestMessage, local, err := readPeer(reader)
 	if err != nil {
 		return err
 	}
-	defer target.close()
-	if err := writer.header(message{V: protocolVersion, Type: "ready", ResumeOffset: offset(target.state.VerifiedOffset), PrefixSHA256: target.state.PrefixSHA256}); err != nil {
+	if canceled(local) {
+		_ = writer.peer(peerMessage{V: protocolVersion, Type: "cancel"})
+		return writeStatus(writer, "canceled", nil)
+	}
+	if local != nil {
+		return problem("protocol_error", "target does not accept CONTROL type %q", local.Type)
+	}
+	if manifestMessage.Type == "error" {
+		return peerProblem(manifestMessage)
+	}
+	if manifestMessage.Type != "manifest" || manifestMessage.Manifest == nil {
+		return problem("protocol_error", "target expected manifest")
+	}
+	name := input.Name
+	if name == "" {
+		name = manifestMessage.Manifest.Name
+	}
+	target, err := openTarget(targetInput{
+		Directory:    input.Directory,
+		Name:         name,
+		Manifest:     *manifestMessage.Manifest,
+		TransferID:   input.TransferID,
+		SourceSHA256: input.SourceSHA256,
+	})
+	if err != nil {
+		sendPeerError(writer, err)
 		return err
 	}
+	defer target.close()
+	if err := writer.peer(peerMessage{
+		V:            protocolVersion,
+		Type:         "resume",
+		ResumeOffset: offset(target.state.VerifiedOffset),
+		PrefixSHA256: target.state.PrefixSHA256,
+	}); err != nil {
+		return err
+	}
+
 	for {
-		var ctl control
-		if err := reader.header(&ctl); err != nil {
+		message, local, err := readPeer(reader)
+		if err != nil {
 			return err
 		}
-		if ctl.V != protocolVersion {
-			return problem("unsupported_version", "protocol version %d is not supported", ctl.V)
+		if canceled(local) {
+			if err := target.cancel(); err != nil {
+				sendPeerError(writer, err)
+				return err
+			}
+			_ = writer.peer(peerMessage{V: protocolVersion, Type: "cancel"})
+			return writeStatus(writer, "canceled", nil)
 		}
-		switch ctl.Type {
+		if local != nil {
+			return problem("protocol_error", "target does not accept CONTROL type %q", local.Type)
+		}
+		switch message.Type {
 		case "chunk":
-			if ctl.Length <= 0 || ctl.Length > target.manifest.ChunkSize {
-				return problem("protocol_error", "invalid chunk length %d", ctl.Length)
-			}
-			payload := make([]byte, ctl.Length)
-			if err := reader.bytes(payload); err != nil {
+			if message.Offset == nil || message.Length <= 0 || message.Length > target.manifest.ChunkSize || !validHash(message.SHA256) {
+				err := problem("protocol_error", "invalid chunk metadata")
+				sendPeerError(writer, err)
 				return err
 			}
-			if err := target.writeChunk(ctl.Offset, payload, ctl.SHA256); err != nil {
+			payload, local, err := readPeerBytes(reader)
+			if err != nil {
 				return err
 			}
-			if err := writer.header(message{V: protocolVersion, Type: "ack", Offset: offset(target.state.VerifiedOffset)}); err != nil {
+			if canceled(local) {
+				if err := target.cancel(); err != nil {
+					return err
+				}
+				_ = writer.peer(peerMessage{V: protocolVersion, Type: "cancel"})
+				return writeStatus(writer, "canceled", nil)
+			}
+			if local != nil {
+				return problem("protocol_error", "target does not accept CONTROL type %q while reading a chunk", local.Type)
+			}
+			if len(payload) != message.Length {
+				err := problem("protocol_error", "chunk DATA length %d does not match metadata %d", len(payload), message.Length)
+				sendPeerError(writer, err)
+				return err
+			}
+			if err := target.writeChunk(*message.Offset, payload, message.SHA256); err != nil {
+				sendPeerError(writer, err)
+				return err
+			}
+			if err := writer.peer(peerMessage{V: protocolVersion, Type: "ack", Offset: offset(target.state.VerifiedOffset)}); err != nil {
 				return err
 			}
 		case "commit":
-			if err := target.commit(); err != nil {
+			if message.SHA256 != target.manifest.SHA256 {
+				err := problem("integrity_error", "commit sha256 does not match manifest")
+				sendPeerError(writer, err)
 				return err
 			}
-			return writer.header(message{V: protocolVersion, Type: "complete", Path: target.destination})
-		case "close":
-			return writer.header(message{V: protocolVersion, Type: "done", ResumeOffset: offset(target.state.VerifiedOffset), PrefixSHA256: target.state.PrefixSHA256})
+			if err := target.commit(); err != nil {
+				sendPeerError(writer, err)
+				return err
+			}
+			if err := writer.peer(peerMessage{V: protocolVersion, Type: "complete"}); err != nil {
+				return err
+			}
+			return writeStatus(writer, "complete", map[string]any{"path": target.destination, "sha256": target.manifest.SHA256, "size": target.manifest.Size})
 		case "cancel":
 			if err := target.cancel(); err != nil {
 				return err
 			}
-			return writer.header(message{V: protocolVersion, Type: "canceled"})
+			return writeStatus(writer, "canceled", nil)
+		case "error":
+			return peerProblem(message)
 		default:
-			return problem("protocol_error", "target does not accept %q", ctl.Type)
+			return problem("protocol_error", "target does not accept peer message %q", message.Type)
 		}
 	}
 }

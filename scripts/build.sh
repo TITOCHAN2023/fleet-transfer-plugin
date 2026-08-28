@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-dist="$root/dist"
+dist=${FLEET_PLUGIN_DIST:-"$root/dist"}
 mkdir -p "$dist"
 
 for target in \
@@ -16,7 +16,7 @@ do
   if [ "$goos" = "windows" ]; then suffix=".exe"; fi
   output="$dist/fleet-transfer-plugin-$goos-$goarch$suffix"
   (cd "$root" && GOOS=$goos GOARCH=$goarch CGO_ENABLED=0 \
-    go build -trimpath -ldflags "-s -w" -o "$output" .)
+    go build -trimpath -buildvcs=false -ldflags "-s -w" -o "$output" .)
 done
 
 if command -v sha256sum >/dev/null 2>&1; then

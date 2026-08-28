@@ -162,51 +162,112 @@ func serveSource(reader *frameReader, writer *frameWriter, input sourceInput) er
 	}
 	defer source.close()
 
-	if err := writer.header(message{V: protocolVersion, Type: "ready", Manifest: &source.manifest}); err != nil {
+	if err := writeStatus(writer, "ready", map[string]any{"role": "source"}); err != nil {
 		return err
 	}
-	for {
-		var ctl control
-		if err := reader.header(&ctl); err != nil {
+	if err := writer.peer(peerMessage{V: protocolVersion, Type: "manifest", Manifest: &source.manifest}); err != nil {
+		return err
+	}
+
+	resume, local, err := readPeer(reader)
+	if err != nil {
+		return err
+	}
+	if canceled(local) {
+		_ = writer.peer(peerMessage{V: protocolVersion, Type: "cancel"})
+		return writeStatus(writer, "canceled", nil)
+	}
+	if local != nil {
+		return problem("protocol_error", "source does not accept CONTROL type %q", local.Type)
+	}
+	if resume.Type == "error" {
+		return peerProblem(resume)
+	}
+	if resume.Type == "cancel" {
+		return writeStatus(writer, "canceled", nil)
+	}
+	if resume.Type != "resume" || resume.ResumeOffset == nil || !validHash(resume.PrefixSHA256) {
+		return problem("protocol_error", "source expected a valid resume message")
+	}
+	prefix, err := source.prefix(*resume.ResumeOffset)
+	if err != nil {
+		sendPeerError(writer, err)
+		return err
+	}
+	if prefix != resume.PrefixSHA256 {
+		err := problem("integrity_error", "target resume prefix does not match source")
+		sendPeerError(writer, err)
+		return err
+	}
+
+	for next := *resume.ResumeOffset; next < source.manifest.Size; {
+		length := source.manifest.ChunkSize
+		if remaining := source.manifest.Size - next; remaining < int64(length) {
+			length = int(remaining)
+		}
+		payload, digest, err := source.chunk(next, length)
+		if err != nil {
+			sendPeerError(writer, err)
 			return err
 		}
-		if ctl.V != protocolVersion {
-			return problem("unsupported_version", "protocol version %d is not supported", ctl.V)
+		if err := writer.peer(peerMessage{V: protocolVersion, Type: "chunk", Offset: offset(next), Length: len(payload), SHA256: digest}); err != nil {
+			return err
 		}
-		switch ctl.Type {
-		case "read":
-			payload, digest, err := source.chunk(ctl.Offset, ctl.Length)
-			if err != nil {
-				return err
-			}
-			if err := writer.header(message{V: protocolVersion, Type: "chunk", Offset: offset(ctl.Offset), Length: len(payload), SHA256: digest}); err != nil {
-				return err
-			}
-			if err := writer.bytes(payload); err != nil {
-				return err
-			}
-		case "prefix":
-			digest, err := source.prefix(ctl.Offset)
-			if err != nil {
-				return err
-			}
-			if err := writer.header(message{V: protocolVersion, Type: "prefix", Offset: offset(ctl.Offset), SHA256: digest}); err != nil {
-				return err
-			}
-		case "close":
-			if err := sourceUnchanged(source.file, source.info); err != nil {
-				return err
-			}
-			return writer.header(message{V: protocolVersion, Type: "done"})
-		case "cancel":
-			if err := source.close(); err != nil {
-				return problem("io_error", "close canceled source: %v", err)
-			}
-			return writer.header(message{V: protocolVersion, Type: "canceled"})
-		default:
-			return problem("protocol_error", "source does not accept %q", ctl.Type)
+		if err := writer.data(payload); err != nil {
+			return err
 		}
+		ack, local, err := readPeer(reader)
+		if err != nil {
+			return err
+		}
+		if canceled(local) {
+			_ = writer.peer(peerMessage{V: protocolVersion, Type: "cancel"})
+			return writeStatus(writer, "canceled", nil)
+		}
+		if local != nil {
+			return problem("protocol_error", "source does not accept CONTROL type %q", local.Type)
+		}
+		if ack.Type == "error" {
+			return peerProblem(ack)
+		}
+		if ack.Type == "cancel" {
+			return writeStatus(writer, "canceled", nil)
+		}
+		want := next + int64(len(payload))
+		if ack.Type != "ack" || ack.Offset == nil || *ack.Offset != want {
+			return problem("protocol_error", "source expected ack offset %d", want)
+		}
+		next = want
 	}
+
+	if err := sourceUnchanged(source.file, source.info); err != nil {
+		sendPeerError(writer, err)
+		return err
+	}
+	if err := writer.peer(peerMessage{V: protocolVersion, Type: "commit", SHA256: source.manifest.SHA256}); err != nil {
+		return err
+	}
+	complete, local, err := readPeer(reader)
+	if err != nil {
+		return err
+	}
+	if canceled(local) {
+		_ = writer.peer(peerMessage{V: protocolVersion, Type: "cancel"})
+		return writeStatus(writer, "canceled", nil)
+	}
+	if local != nil {
+		return problem("protocol_error", "source does not accept CONTROL type %q", local.Type)
+	}
+	if complete.Type == "error" {
+		return peerProblem(complete)
+	}
+	if complete.Type == "cancel" {
+		return writeStatus(writer, "canceled", nil)
+	}
+	if complete.Type != "complete" {
+		return problem("protocol_error", "source expected complete")
+	}
+	return writeStatus(writer, "complete", map[string]any{"sha256": source.manifest.SHA256, "size": source.manifest.Size})
 }
 
 func absolutePath(path string) (string, error) {

@@ -2,7 +2,9 @@
 
 ## Trust boundary
 
-This binary is a narrow file-system adapter. It trusts Fleet core to authenticate the account and peers, obtain fresh scoped signaling credentials, establish an encrypted transport, and show an explicit approval dialog on **both** devices. The plugin manifest marks both `prepare_source` and `prepare_target` as `approval_actions`; a host must not downgrade them because its general command permit is `allow`.
+This binary is a narrow file-system adapter. It trusts Fleet core to authenticate the account and peers, obtain fresh scoped signaling credentials, establish an encrypted transport, and show a one-time explicit approval dialog on **both** devices. The plugin manifest declares `approval: both_once` and marks both `prepare_source` and `prepare_target` as `approval_actions`; a host must not downgrade them because its general command permit is `allow`.
+
+Fleet core preserves and forwards bounded `fleet.plugin.peer.v1` DATA frames but does not decode the private `fleet.transfer.v2` messages inside them. Transfer-specific validation stays at the source and target plugin endpoints; adding manifest, hash, resume, chunk, acknowledgement, or commit handling to Fleet core would widen the trust boundary and is explicitly unsupported.
 
 Fleet core must domain-separate and SHA-256 hash its source identity binding before invoking `prepare_target`. The ABI field is named `source`, but the plugin accepts only a lowercase SHA-256 digest and persists it as `source_sha256`. Raw device IDs, account IDs, and credentials are never stored.
 

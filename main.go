@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 type oneShotResponse struct {
 	OK     bool `json:"ok"`
@@ -34,12 +34,28 @@ func main() {
 
 func manifest() map[string]any {
 	return map[string]any{
+		"schema_version":   1,
 		"id":               "fleet.transfer",
 		"name":             "Fleet Transfer",
 		"version":          version,
 		"protocol":         protocolName,
+		"runtime":          "peer",
 		"actions":          []string{"prepare_source", "prepare_target"},
 		"approval_actions": []string{"prepare_source", "prepare_target"},
+		"action_specs": map[string]any{
+			"prepare_source": map[string]string{"runtime": "peer", "role": "source"},
+			"prepare_target": map[string]string{"runtime": "peer", "role": "target"},
+		},
+		"peer_protocols": []any{map[string]any{
+			"id":        "fleet.transfer.v2",
+			"abi":       protocolName,
+			"transport": "direct_ordered",
+			"approval":  "both_once",
+			"roles": map[string]string{
+				"source": "prepare_source",
+				"target": "prepare_target",
+			},
+		}},
 	}
 }
 

@@ -1,6 +1,6 @@
 # Fleet Transfer Plugin
 
-`fleet.transfer` is Fleet's official, MIT-licensed file-system adapter for direct file transfers. It prepares one regular source file for streaming and writes one received file safely. The Fleet client, Tool, and Hub remain responsible for authentication, user consent, peer selection, WebRTC negotiation, encryption, transport, and cancellation.
+`fleet.transfer` is Fleet's official, MIT-licensed peer plugin for direct file transfers. It reads one regular source file and writes one received file safely. The Fleet client, Tool, and Hub remain responsible for authentication, user consent, peer selection, direct transport negotiation, encryption, and session cancellation.
 
 The plugin deliberately does **not** implement a relay and does not send file bytes through Fleet's HTTP, WebSocket, Worker, or Durable Object paths.
 
@@ -26,7 +26,7 @@ Both actions must always require explicit approval on the device, even when the 
 
 Fleet core passes `source` as an opaque, lowercase SHA-256 binding. It must never pass a raw device or account identifier; the sidecar stores only that digest.
 
-The process speaks [`fleet.plugin.stream.v1`](PROTOCOL.md) over stdin/stdout. Stdout is a framed stream, not the legacy one-request/one-response plugin ABI.
+The process speaks the generic [`fleet.plugin.peer.v1`](PROTOCOL.md) FLPP ABI over stdin/stdout. Fleet core handles only local CONTROL lifecycle and transparently copies bounded DATA frames between the approved direct peers. The manifest, resume checkpoint, chunk metadata and bytes, hashes, acknowledgements, commit, and application errors belong to the plugin's private `fleet.transfer.v2` DATA protocol.
 
 ```bash
 go test ./...
@@ -48,7 +48,7 @@ Or on Windows PowerShell:
 
 ## Status
 
-Version `0.1.0` defines and tests the local streaming adapter. It is not useful by itself: Fleet core must connect two approved plugin sessions over an authenticated, encrypted, peer-to-peer transport.
+Version `0.2.0` implements the source and target endpoints on the generic peer ABI. It is not useful by itself: Fleet core must connect two approved plugin sessions over an authenticated, encrypted, reliable ordered direct transport. Version 0.1's newline/raw-byte ABI remains documented for pinned legacy hosts, but 0.2 does not advertise it.
 
 ## License
 

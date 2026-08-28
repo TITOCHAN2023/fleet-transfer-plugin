@@ -1,9 +1,21 @@
 {
-  "schema": 1,
+  "schema_version": 1,
   "id": "fleet.transfer",
   "name": "Fleet Transfer",
-  "version": "0.1.0",
-  "protocol": "fleet.plugin.stream.v1",
+  "version": "0.2.0",
+  "protocol": "fleet.plugin.peer.v1",
+  "runtime": "peer",
   "actions": ["prepare_source", "prepare_target"],
-  "approval_actions": ["prepare_source", "prepare_target"]
+  "approval_actions": ["prepare_source", "prepare_target"],
+  "action_specs": {
+    "prepare_source": {"runtime": "peer", "role": "source"},
+    "prepare_target": {"runtime": "peer", "role": "target"}
+  },
+  "peer_protocols": [{
+    "id": "fleet.transfer.v2",
+    "abi": "fleet.plugin.peer.v1",
+    "transport": "direct_ordered",
+    "approval": "both_once",
+    "roles": {"source": "prepare_source", "target": "prepare_target"}
+  }]
 }
