@@ -103,15 +103,21 @@ resume state; explicit cancellation removes only the matching partial state.
 
 The fixed chunk size is exactly 32 KiB, which fills one maximum DATA frame.
 Sizes and offsets remain at or below JavaScript's safe integer limit. Hashes are
-lowercase hexadecimal SHA-256. Resume sidecar version 1 remains readable, so a
-verified partial created by plugin 0.1 is not discarded solely by this ABI
-upgrade.
+lowercase hexadecimal SHA-256. State sidecar version 2 adds a bounded `phase`
+field (`receiving`, `publishing`, or `published`). Resume sidecar version 1
+remains readable as `receiving`, so a verified partial created by plugin 0.1 is
+not discarded solely by this ABI upgrade.
 
-The hidden sidecar contains the destination, manifest, `transfer_id`, opaque
-`source_sha256` binding, verified offset, and SHA-256 of the complete verified
-prefix. On restart the target requires an exact binding match, re-hashes the
-verified prefix, rejects modifications, and truncates only an unacknowledged
-tail left by an interrupted process.
+The hidden sidecar contains the phase, destination, manifest, `transfer_id`,
+opaque `source_sha256` binding, verified offset, and SHA-256 of the complete
+verified prefix. During receipt the target requires an exact binding match,
+re-hashes the verified prefix, rejects modifications, and truncates only an
+unacknowledged tail left by an interrupted process. After atomic publication,
+the sidecar remains as a `published` receipt. A new round with the exact same
+binding and manifest reopens and hashes the destination, reports the full
+resume offset, accepts the repeated commit, and converges to `complete`. A
+missing/mismatched receipt or any content/path mismatch never grants
+idempotency and never permits overwrite.
 
 Stable application and local status codes include `invalid_request`,
 `unsupported_version`, `unknown_action`, `invalid_path`, `unsafe_source`,

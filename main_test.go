@@ -108,6 +108,73 @@ func TestResumeFromVerifiedChunk(t *testing.T) {
 	assertFile(t, destination, data)
 }
 
+func TestLegacyV1ResumeStateRemainsReadable(t *testing.T) {
+	dir := t.TempDir()
+	data := patternedBytes(transportChunk * 2)
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", data, transportChunk)
+	input := targetRequest(destination, manifest)
+	target, err := openTarget(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(data[:transportChunk])
+	if err := target.writeChunk(0, data[:transportChunk], hex.EncodeToString(digest[:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.close(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := readState(target.sidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.V = 1
+	state.Phase = ""
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target.sidecar, append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed, err := openTarget(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.close()
+	if resumed.state.V != resumeStateVersion || resumed.state.Phase != resumePhaseReceiving || resumed.state.VerifiedOffset != transportChunk {
+		t.Fatalf("normalized legacy state = %+v", resumed.state)
+	}
+}
+
+func TestPublishingStateMustBeComplete(t *testing.T) {
+	dir := t.TempDir()
+	data := patternedBytes(transportChunk * 2)
+	destination := filepath.Join(dir, "destination.bin")
+	manifest := manifestFor("source.bin", data, transportChunk)
+	input := targetRequest(destination, manifest)
+	target, err := openTarget(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(data[:transportChunk])
+	if err := target.writeChunk(0, data[:transportChunk], hex.EncodeToString(digest[:])); err != nil {
+		t.Fatal(err)
+	}
+	target.state.Phase = resumePhasePublishing
+	if err := target.persistState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = openTarget(input)
+	assertErrorCode(t, err, "partial_conflict")
+}
+
 func TestTamperedPartialIsRejected(t *testing.T) {
 	dir := t.TempDir()
 	data := patternedBytes(transportChunk * 2)
@@ -381,6 +448,276 @@ func TestExistingTargetIsNeverOverwritten(t *testing.T) {
 	_, err := openTarget(targetRequest(destination, manifest))
 	assertErrorCode(t, err, "target_exists")
 	assertFile(t, destination, []byte("keep me"))
+}
+
+func TestMatchingExistingTargetWithoutReceiptIsNotIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "existing.txt")
+	data := []byte("already here with the exact expected content")
+	if err := os.WriteFile(destination, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := manifestFor("source.txt", data, transportChunk)
+	_, err := openTarget(targetRequest(destination, manifest))
+	assertErrorCode(t, err, "target_exists")
+	assertFile(t, destination, data)
+}
+
+func TestPublishedTransferRetryConvergesAfterCompletionWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "received.bin")
+	data := patternedBytes(transportChunk + 19)
+	manifest := manifestFor("source.bin", data, transportChunk)
+	input := targetRequest(destination, manifest)
+	firstStream := targetCommitStream(t, input, data)
+
+	// ready, resume, and two acknowledgements are written before commit. The
+	// fifth output is peer complete, so this fault is after durable publication
+	// but before either peer_done or local completion can escape the process.
+	failedOutput := &failFromWrite{failAt: 5}
+	if err := runSession(bytes.NewReader(firstStream), failedOutput); err == nil {
+		t.Fatal("completion write fault unexpectedly succeeded")
+	}
+	assertFile(t, destination, data)
+	partial, sidecar := transferPaths(destination)
+	assertMissing(t, partial)
+	receipt, err := readState(sidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.V != resumeStateVersion || receipt.Phase != resumePhasePublished || receipt.TransferID != input.TransferID || receipt.SourceSHA256 != input.SourceSHA256 {
+		t.Fatalf("published receipt = %+v", receipt)
+	}
+
+	retryStream := targetCommitStream(t, input, nil)
+	var retryOutput bytes.Buffer
+	if err := runSession(bytes.NewReader(retryStream), &retryOutput); err != nil {
+		t.Fatalf("same transfer did not converge after publication: %v", err)
+	}
+	frames := newFrameReader(&retryOutput)
+	var ready, completed localMessage
+	if err := frames.control(&ready); err != nil || ready.Status != "ready" {
+		t.Fatalf("retry ready = %+v, err = %v", ready, err)
+	}
+	resumeFrame, err := frames.next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resume peerMessage
+	if err := decodeStrict(resumeFrame.payload, &resume, "resume"); err != nil || resume.Type != "resume" || resume.ResumeOffset == nil || *resume.ResumeOffset != int64(len(data)) || resume.PrefixSHA256 != manifest.SHA256 {
+		t.Fatalf("retry resume = %+v, err = %v", resume, err)
+	}
+	completeFrame, err := frames.next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var complete peerMessage
+	if err := decodeStrict(completeFrame.payload, &complete, "complete"); err != nil || complete.Type != "complete" {
+		t.Fatalf("retry peer complete = %+v, err = %v", complete, err)
+	}
+	if err := frames.control(&completed); err != nil || completed.Status != "complete" {
+		t.Fatalf("retry completion = %+v, err = %v", completed, err)
+	}
+
+	differentTransfer := input
+	differentTransfer.TransferID = "another-transfer"
+	_, err = openTarget(differentTransfer)
+	assertErrorCode(t, err, "target_exists")
+	differentSource := input
+	differentSource.SourceSHA256 = hashText("another-source")
+	_, err = openTarget(differentSource)
+	assertErrorCode(t, err, "target_exists")
+	differentManifest := input
+	differentManifest.Manifest = manifestFor("other.bin", []byte("other"), transportChunk)
+	_, err = openTarget(differentManifest)
+	assertErrorCode(t, err, "target_exists")
+	assertFile(t, destination, data)
+}
+
+func TestPublishingReceiptRecoversLinkCreatedBeforeReceiptCommit(t *testing.T) {
+	target, destination, data := targetReadyToCommit(t)
+	target.state.Phase = resumePhasePublishing
+	if err := target.persistState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(target.partial, destination); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.close(); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := openTarget(targetRequest(destination, target.manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.close()
+	if !recovered.published || recovered.state.Phase != resumePhasePublished {
+		t.Fatalf("recovered target = published:%v state:%+v", recovered.published, recovered.state)
+	}
+	if err := recovered.commit(); err != nil {
+		t.Fatalf("recovered commit was not idempotent: %v", err)
+	}
+	assertFile(t, destination, data)
+	assertMissing(t, target.partial)
+}
+
+func TestPublishedReceiptDoesNotBlessReplacedDestination(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	replacement := []byte("not the published transfer")
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(destination, replacement, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := openTarget(targetRequest(destination, target.manifest))
+	assertErrorCode(t, err, "integrity_error")
+	assertFile(t, destination, replacement)
+}
+
+func TestPublishedRetryRejectsReplacementAfterOpen(t *testing.T) {
+	target, destination, _ := targetReadyToCommit(t)
+	if err := target.commit(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openTarget(targetRequest(destination, target.manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+
+	original := destination + ".published"
+	if err := os.Rename(destination, original); err != nil {
+		t.Fatal(err)
+	}
+	replacement := []byte("replacement after published retry opened")
+	if err := os.WriteFile(destination, replacement, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertErrorCode(t, reopened.commit(), "unsafe_target")
+	assertFile(t, destination, replacement)
+}
+
+func TestCommitRejectsPartialInodeSwapAtLink(t *testing.T) {
+	target, destination, data := targetReadyToCommit(t)
+	defer target.close()
+	originalLink := linkTargetFile
+	t.Cleanup(func() { linkTargetFile = originalLink })
+
+	originalPath := target.partial + ".hashed"
+	foreign := []byte("foreign partial must survive")
+	linkTargetFile = func(source, destination string) error {
+		if err := os.Rename(source, originalPath); err != nil {
+			return err
+		}
+		if err := os.WriteFile(source, foreign, 0o600); err != nil {
+			return err
+		}
+		return os.Link(source, destination)
+	}
+
+	assertErrorCode(t, target.commit(), "unsafe_target")
+	assertMissing(t, destination)
+	assertFile(t, target.partial, foreign)
+	assertFile(t, originalPath, data)
+	if _, err := os.Lstat(target.sidecar); err != nil {
+		t.Fatalf("failed commit removed resume receipt: %v", err)
+	}
+	assertNoGlob(t, filepath.Join(filepath.Dir(destination), ".fleet-transfer-link-*"))
+}
+
+func TestCommitPreservesReplacementInstalledBeforeLinkReturns(t *testing.T) {
+	target, destination, data := targetReadyToCommit(t)
+	defer target.close()
+	originalLink := linkTargetFile
+	t.Cleanup(func() { linkTargetFile = originalLink })
+
+	createdLink := destination + ".created-link"
+	foreign := []byte("replacement installed before link returned")
+	linkTargetFile = func(source, destination string) error {
+		if err := os.Link(source, destination); err != nil {
+			return err
+		}
+		if err := os.Rename(destination, createdLink); err != nil {
+			return err
+		}
+		return os.WriteFile(destination, foreign, 0o600)
+	}
+
+	assertErrorCode(t, target.commit(), "unsafe_target")
+	assertFile(t, destination, foreign)
+	assertFile(t, createdLink, data)
+	assertFile(t, target.partial, data)
+	assertNoGlob(t, filepath.Join(filepath.Dir(destination), ".fleet-transfer-link-*"))
+}
+
+func TestCommitRejectsPartialSymlinkSwapAtLink(t *testing.T) {
+	target, destination, data := targetReadyToCommit(t)
+	defer target.close()
+	originalLink := linkTargetFile
+	t.Cleanup(func() { linkTargetFile = originalLink })
+
+	originalPath := target.partial + ".hashed"
+	victim := filepath.Join(filepath.Dir(destination), "victim.bin")
+	victimData := []byte("victim must survive")
+	if err := os.WriteFile(victim, victimData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var injected error
+	linkTargetFile = func(source, destination string) error {
+		if err := os.Rename(source, originalPath); err != nil {
+			return err
+		}
+		if err := os.Symlink(victim, source); err != nil {
+			injected = err
+			return err
+		}
+		return os.Link(source, destination)
+	}
+
+	err := target.commit()
+	if injected != nil {
+		t.Skipf("symlink swap unavailable: %v", injected)
+	}
+	assertErrorCode(t, err, "unsafe_target")
+	assertMissing(t, destination)
+	assertFile(t, victim, victimData)
+	assertFile(t, originalPath, data)
+	info, statErr := os.Lstat(target.partial)
+	if statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("swapped partial symlink was removed or changed: info=%v err=%v", info, statErr)
+	}
+	assertNoGlob(t, filepath.Join(filepath.Dir(destination), ".fleet-transfer-link-*"))
+}
+
+func TestCommitPreservesDestinationReplacedAfterLink(t *testing.T) {
+	target, destination, data := targetReadyToCommit(t)
+	defer target.close()
+	originalHook := afterTargetFileLink
+	t.Cleanup(func() { afterTargetFileLink = originalHook })
+
+	createdLink := destination + ".created-link"
+	foreign := []byte("replacement must not be deleted")
+	afterTargetFileLink = func(path string) {
+		if err := os.Rename(path, createdLink); err != nil {
+			t.Errorf("move created link: %v", err)
+			return
+		}
+		if err := os.WriteFile(path, foreign, 0o600); err != nil {
+			t.Errorf("install replacement: %v", err)
+		}
+	}
+
+	assertErrorCode(t, target.commit(), "unsafe_target")
+	assertFile(t, destination, foreign)
+	assertFile(t, createdLink, data)
+	assertFile(t, target.partial, data)
+	assertNoGlob(t, filepath.Join(filepath.Dir(destination), ".fleet-transfer-link-*"))
 }
 
 func TestSymlinksAreRejected(t *testing.T) {
@@ -665,6 +1002,63 @@ func transferDirect(t *testing.T, data []byte, chunkSize int) string {
 	return destination
 }
 
+func targetReadyToCommit(t *testing.T) (*targetFile, string, []byte) {
+	t.Helper()
+	data := patternedBytes(transportChunk + 17)
+	destination := filepath.Join(t.TempDir(), "destination.bin")
+	manifest := manifestFor("source.bin", data, transportChunk)
+	target, err := openTarget(targetRequest(destination, manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for next := int64(0); next < int64(len(data)); {
+		length := transportChunk
+		if remaining := len(data) - int(next); remaining < length {
+			length = remaining
+		}
+		payload := data[next : next+int64(length)]
+		digest := sha256.Sum256(payload)
+		if err := target.writeChunk(next, payload, hex.EncodeToString(digest[:])); err != nil {
+			t.Fatal(err)
+		}
+		next += int64(length)
+	}
+	return target, destination, data
+}
+
+func targetCommitStream(t *testing.T, input targetInput, data []byte) []byte {
+	t.Helper()
+	var stream bytes.Buffer
+	writeTestControl(t, &stream, openWithInput(t, "prepare_target", targetOpenFromInput(input)))
+	writeTestPeer(t, &stream, peerMessage{V: protocolVersion, Type: "manifest", Manifest: &input.Manifest})
+	for next := 0; next < len(data); next += transportChunk {
+		length := transportChunk
+		if remaining := len(data) - next; remaining < length {
+			length = remaining
+		}
+		payload := data[next : next+length]
+		digest := sha256.Sum256(payload)
+		writeTestPeer(t, &stream, peerMessage{V: protocolVersion, Type: "chunk", Offset: offset(int64(next)), Length: length, SHA256: hex.EncodeToString(digest[:])})
+		writeTestData(t, &stream, payload)
+	}
+	writeTestPeer(t, &stream, peerMessage{V: protocolVersion, Type: "commit", SHA256: input.Manifest.SHA256})
+	return stream.Bytes()
+}
+
+type failFromWrite struct {
+	bytes.Buffer
+	writes int
+	failAt int
+}
+
+func (w *failFromWrite) Write(value []byte) (int, error) {
+	w.writes++
+	if w.writes >= w.failAt {
+		return 0, io.ErrClosedPipe
+	}
+	return w.Buffer.Write(value)
+}
+
 func writeRemaining(t *testing.T, source *sourceFile, target *targetFile) {
 	t.Helper()
 	for offset := target.state.VerifiedOffset; offset < source.manifest.Size; offset = target.state.VerifiedOffset {
@@ -736,6 +1130,17 @@ func assertMissing(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("%s still exists or cannot be inspected: %v", path, err)
+	}
+}
+
+func assertNoGlob(t *testing.T, pattern string) {
+	t.Helper()
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("unexpected files matching %s: %v", pattern, matches)
 	}
 }
 

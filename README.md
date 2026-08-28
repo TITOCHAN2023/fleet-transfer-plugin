@@ -11,18 +11,21 @@ The plugin deliberately does **not** implement a relay and does not send file by
 - Source is a regular file, never a symbolic link, and stays open on the same file descriptor from pre-hash through streaming.
 - SHA-256 for the complete file and every chunk.
 - A fixed 32 KiB chunk size and bounded memory.
-- A `0600` partial file and resume sidecar in the destination directory.
+- A `0600` partial file and private state sidecar in the destination directory.
 - Resume only from a verified chunk boundary; modified partial data is rejected.
 - Existing destinations and destination symlinks are never overwritten.
-- Final `fsync` followed by an atomic, no-clobber publish on file systems that support hard links.
+- Final `fsync` followed by an inode-checked, atomic, no-clobber publish on file systems that support hard links.
+- A durable published receipt lets the exact same transfer/source/manifest retry converge after publication without treating unrelated existing files as successful.
 - Explicit `cancel` removes only resume files whose identity and sidecar binding still match; process interruption keeps resumable data.
 
 ## Fleet integration
 
-Both actions must always require explicit approval on the device, even when the device's general permit is `allow`:
+Both actions must always require explicit approval on the device, even when the device's general permit is `allow`. Approval happens before Fleet starts the plugin and before the private manifest exists, so the dialog can show only the action's fixed manifest metadata and canonical bounded open input:
 
-- `prepare_source`: show the source path, peer, size, and full SHA-256 before transfer.
-- `prepare_target`: show the local directory/name, peer, size, and no-overwrite policy before transfer.
+- `prepare_source`: the local source path and fixed chunk size.
+- `prepare_target`: the local directory/name, transfer ID, opaque source binding, and no-overwrite policy.
+
+File size and full SHA-256 are computed by the source plugin only after approval. The target learns them later through the plugin-private manifest; Fleet core must not claim that either value was displayed during approval.
 
 Fleet core passes `source` as an opaque, lowercase SHA-256 binding. It must never pass a raw device or account identifier; the sidecar stores only that digest.
 
@@ -48,7 +51,7 @@ Or on Windows PowerShell:
 
 ## Status
 
-Version `0.2.0` implements the source and target endpoints on the generic peer ABI. It is not useful by itself: Fleet core must connect two approved plugin sessions over an authenticated, encrypted, reliable ordered direct transport. Version 0.1's newline/raw-byte ABI remains documented for pinned legacy hosts, but 0.2 does not advertise it.
+Version `0.2.1` implements the source and target endpoints on the generic peer ABI. It is not useful by itself: Fleet core must connect two approved plugin sessions over an authenticated, encrypted, reliable ordered direct transport. Version 0.1's newline/raw-byte ABI remains documented for pinned legacy hosts, but 0.2 does not advertise it.
 
 ## License
 

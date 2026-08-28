@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "fleet.transfer",
   "name": "Fleet Transfer",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "protocol": "fleet.plugin.peer.v1",
   "runtime": "peer",
   "actions": ["prepare_source", "prepare_target"],

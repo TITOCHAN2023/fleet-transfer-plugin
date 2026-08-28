@@ -16,6 +16,7 @@ import (
 
 type resumeState struct {
 	V              int    `json:"v"`
+	Phase          string `json:"phase,omitempty"`
 	Destination    string `json:"destination"`
 	Size           int64  `json:"size"`
 	SHA256         string `json:"sha256"`
@@ -34,7 +35,19 @@ type targetFile struct {
 	manifest    fileManifest
 	state       resumeState
 	prefix      hash.Hash
+	published   bool
 }
+
+const (
+	resumePhaseReceiving  = "receiving"
+	resumePhasePublishing = "publishing"
+	resumePhasePublished  = "published"
+)
+
+var (
+	linkTargetFile      = os.Link
+	afterTargetFileLink = func(string) {}
+)
 
 func openTarget(input targetInput) (*targetFile, error) {
 	directory, err := absoluteDirectory(input.Directory)
@@ -55,9 +68,6 @@ func openTarget(input targetInput) (*targetFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := destinationAvailable(destination); err != nil {
-		return nil, err
-	}
 	dirInfo, err := os.Stat(directory)
 	if err != nil || !dirInfo.IsDir() {
 		return nil, problem("invalid_path", "destination directory is not available")
@@ -73,6 +83,16 @@ func openTarget(input targetInput) (*targetFile, error) {
 			TransferID:   input.TransferID,
 			SourceSHA256: input.SourceSHA256,
 		},
+	}
+	destinationInfo, destinationExists, err := inspectDestination(destination)
+	if err != nil {
+		return nil, err
+	}
+	if destinationExists {
+		if err := target.openPublished(destinationInfo); err != nil {
+			return nil, err
+		}
+		return target, nil
 	}
 	partExists, err := pathExists(partial)
 	if err != nil {
@@ -97,6 +117,23 @@ func openTarget(input targetInput) (*targetFile, error) {
 	return target, nil
 }
 
+func inspectDestination(path string) (os.FileInfo, bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, problem("invalid_path", "inspect destination: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, true, problem("unsafe_target", "destination must not be a symbolic link")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, true, problem("target_exists", "destination already exists")
+	}
+	return info, true, nil
+}
+
 func validateManifest(manifest fileManifest) (fileManifest, error) {
 	if manifest.Name == "" || manifest.Name == "." || manifest.Name == ".." || filepath.Base(manifest.Name) != manifest.Name {
 		return fileManifest{}, problem("invalid_request", "manifest name must be a base name")
@@ -116,15 +153,12 @@ func validateManifest(manifest fileManifest) (fileManifest, error) {
 }
 
 func destinationAvailable(path string) error {
-	info, err := os.Lstat(path)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return problem("unsafe_target", "destination must not be a symbolic link")
-		}
-		return problem("target_exists", "destination already exists")
+	_, exists, err := inspectDestination(path)
+	if err != nil {
+		return err
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return problem("invalid_path", "inspect destination: %v", err)
+	if exists {
+		return problem("target_exists", "destination already exists")
 	}
 	return nil
 }
@@ -161,6 +195,7 @@ func (t *targetFile) create() error {
 	t.file = file
 	t.state = resumeState{
 		V:              resumeStateVersion,
+		Phase:          resumePhaseReceiving,
 		Destination:    t.destination,
 		Size:           t.manifest.Size,
 		SHA256:         t.manifest.SHA256,
@@ -184,12 +219,18 @@ func (t *targetFile) resume() error {
 	if err != nil {
 		return err
 	}
-	if state.V != resumeStateVersion || state.Destination != t.destination || state.Size != t.manifest.Size || state.SHA256 != t.manifest.SHA256 || state.ChunkSize != t.manifest.ChunkSize || state.TransferID != t.state.TransferID || state.SourceSHA256 != t.state.SourceSHA256 {
+	phase, ok := normalizedResumePhase(state)
+	if !ok || !t.stateBindingMatches(state) || (phase != resumePhaseReceiving && phase != resumePhasePublishing) {
 		return problem("partial_conflict", "resume state does not match this transfer")
 	}
 	if state.VerifiedOffset < 0 || state.VerifiedOffset > state.Size || (state.VerifiedOffset != state.Size && state.VerifiedOffset%int64(state.ChunkSize) != 0) || !validHash(state.PrefixSHA256) {
 		return problem("partial_conflict", "resume state is invalid")
 	}
+	if phase == resumePhasePublishing && (state.VerifiedOffset != state.Size || state.PrefixSHA256 != state.SHA256) {
+		return problem("partial_conflict", "publishing state is not a complete verified transfer")
+	}
+	state.V = resumeStateVersion
+	state.Phase = phase
 	file, err := openRegular(t.partial, os.O_RDWR)
 	if err != nil {
 		return err
@@ -222,6 +263,96 @@ func (t *targetFile) resume() error {
 	return nil
 }
 
+func normalizedResumePhase(state resumeState) (string, bool) {
+	switch {
+	case state.V == 1 && state.Phase == "":
+		return resumePhaseReceiving, true
+	case state.V == resumeStateVersion && (state.Phase == resumePhaseReceiving || state.Phase == resumePhasePublishing || state.Phase == resumePhasePublished):
+		return state.Phase, true
+	default:
+		return "", false
+	}
+}
+
+func (t *targetFile) stateBindingMatches(state resumeState) bool {
+	return state.Destination == t.destination &&
+		state.Size == t.manifest.Size &&
+		state.SHA256 == t.manifest.SHA256 &&
+		state.ChunkSize == t.manifest.ChunkSize &&
+		state.TransferID == t.state.TransferID &&
+		state.SourceSHA256 == t.state.SourceSHA256
+}
+
+func (t *targetFile) openPublished(destinationInfo os.FileInfo) error {
+	stateExists, err := pathExists(t.sidecar)
+	if err != nil {
+		return err
+	}
+	if !stateExists {
+		return problem("target_exists", "destination already exists")
+	}
+	state, err := readState(t.sidecar)
+	if err != nil {
+		return err
+	}
+	phase, ok := normalizedResumePhase(state)
+	if !ok || !t.stateBindingMatches(state) || (phase != resumePhasePublishing && phase != resumePhasePublished) {
+		return problem("target_exists", "destination already exists")
+	}
+	if state.VerifiedOffset != state.Size || state.PrefixSHA256 != state.SHA256 || !validHash(state.PrefixSHA256) {
+		return problem("partial_conflict", "published resume state is invalid")
+	}
+
+	destination, err := openRegularUnmodified(t.destination, os.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	keepDestinationOpen := false
+	defer func() {
+		if !keepDestinationOpen {
+			_ = destination.Close()
+		}
+	}()
+	hashedInfo, err := verifyCompleteFile(destination, t.destination, t.manifest)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(destinationInfo, hashedInfo) {
+		return problem("unsafe_target", "destination changed while verifying published transfer")
+	}
+
+	partExists, err := pathExists(t.partial)
+	if err != nil {
+		return err
+	}
+	if phase == resumePhasePublishing && !partExists {
+		return problem("partial_conflict", "publishing receipt is missing its partial file")
+	}
+	if partExists {
+		partialInfo, err := os.Lstat(t.partial)
+		if err != nil || !os.SameFile(hashedInfo, partialInfo) {
+			return problem("unsafe_target", "published partial path does not match destination")
+		}
+	}
+
+	t.state = state
+	t.state.V = resumeStateVersion
+	t.state.Phase = resumePhasePublished
+	if phase != resumePhasePublished {
+		if err := t.persistState(); err != nil {
+			return err
+		}
+	}
+	t.published = true
+	if partExists {
+		_ = removeVerifiedRegular(t.partial, hashedInfo)
+	}
+	_ = syncDirectory(filepath.Dir(t.destination))
+	t.file = destination
+	keepDestinationOpen = true
+	return nil
+}
+
 func (t *targetFile) verifyPrefix() error {
 	if _, err := t.file.Seek(0, io.SeekStart); err != nil {
 		return problem("io_error", "rewind partial file: %v", err)
@@ -249,6 +380,9 @@ func (t *targetFile) verifyPrefix() error {
 }
 
 func (t *targetFile) writeChunk(offset int64, payload []byte, declaredHash string) error {
+	if t.published || t.state.Phase != resumePhaseReceiving {
+		return problem("protocol_error", "cannot write chunks after publication started")
+	}
 	if offset != t.state.VerifiedOffset {
 		return problem("protocol_error", "expected offset %d, got %d", t.state.VerifiedOffset, offset)
 	}
@@ -288,45 +422,215 @@ func (t *targetFile) writeChunk(offset int64, payload []byte, declaredHash strin
 }
 
 func (t *targetFile) commit() error {
+	if t.published {
+		if t.file == nil {
+			return problem("io_error", "published target file is not open")
+		}
+		_, err := verifyCompleteFile(t.file, t.destination, t.manifest)
+		return err
+	}
 	if t.state.VerifiedOffset != t.manifest.Size {
 		return problem("protocol_error", "cannot commit %d of %d bytes", t.state.VerifiedOffset, t.manifest.Size)
 	}
-	if _, err := t.file.Seek(0, io.SeekStart); err != nil {
-		return problem("io_error", "rewind partial file: %v", err)
+	if t.file == nil {
+		return problem("io_error", "target file is not open")
 	}
-	hash := sha256.New()
-	if _, err := io.Copy(hash, t.file); err != nil {
-		return problem("io_error", "hash partial file: %v", err)
-	}
-	if actual := hex.EncodeToString(hash.Sum(nil)); actual != t.manifest.SHA256 {
-		return problem("integrity_error", "final sha256 mismatch")
+	hashedInfo, err := verifyCompleteFile(t.file, t.partial, t.manifest)
+	if err != nil {
+		return err
 	}
 	if err := t.file.Sync(); err != nil {
 		return problem("io_error", "sync completed file: %v", err)
 	}
-	if err := t.close(); err != nil {
-		return problem("io_error", "close completed file: %v", err)
+	t.state.V = resumeStateVersion
+	t.state.Phase = resumePhasePublishing
+	if err := t.persistState(); err != nil {
+		return err
 	}
 	if err := destinationAvailable(t.destination); err != nil {
 		return err
 	}
-	if err := os.Link(t.partial, t.destination); err != nil {
+	if err := verifyOpenPath(t.file, t.partial, hashedInfo); err != nil {
+		return err
+	}
+	if err := linkTargetFile(t.partial, t.destination); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return problem("target_exists", "destination appeared before commit")
 		}
 		return problem("io_error", "atomically publish destination: %v", err)
 	}
+	createdInfo, err := os.Lstat(t.destination)
+	if err != nil {
+		return problem("unsafe_target", "inspect newly linked destination: %v", err)
+	}
+	// A source-path swap can make os.Link create a link to the wrong inode. That
+	// link is safe to remove only while it still matches the current source path;
+	// a destination replacement observed after os.Link is never cleanup-owned.
+	if createdInfo.Mode()&os.ModeSymlink != 0 || !createdInfo.Mode().IsRegular() || !os.SameFile(hashedInfo, createdInfo) {
+		cause := problem("unsafe_target", "new destination does not name the hashed file")
+		if linkStillMatchesSource(t.partial, createdInfo) {
+			return cleanupLinkedFailure(t.destination, createdInfo, cause)
+		}
+		return cause
+	}
+	afterTargetFileLink(t.destination)
+	if err := verifyLinkedFile(t.file, t.partial, t.destination, hashedInfo, createdInfo); err != nil {
+		return cleanupLinkedFailure(t.destination, createdInfo, err)
+	}
+	if err := t.close(); err != nil {
+		return cleanupLinkedFailure(t.destination, createdInfo, problem("io_error", "close completed file: %v", err))
+	}
+	t.state.Phase = resumePhasePublished
+	if err := t.persistState(); err != nil {
+		return cleanupLinkedFailure(t.destination, createdInfo, err)
+	}
 	_ = syncDirectory(filepath.Dir(t.destination))
-	// The destination is complete once the no-clobber link succeeds. Cleanup is
-	// best effort so a harmless stale resume file cannot turn success into a
-	// false failure after the final path is already visible.
-	_ = os.Remove(t.partial)
-	_ = os.Remove(t.sidecar)
+	// The published receipt is durable before the private hard-link name is
+	// removed. A new protocol round can therefore prove ownership without ever
+	// treating an arbitrary pre-existing destination as this transfer.
+	t.published = true
+	_ = removeVerifiedRegular(t.partial, hashedInfo)
 	_ = syncDirectory(filepath.Dir(t.destination))
 	return nil
 }
 
+func linkStillMatchesSource(source string, linked os.FileInfo) bool {
+	current, err := os.Lstat(source)
+	if err == nil && os.SameFile(current, linked) {
+		return true
+	}
+	// os.Link follows a symbolic-link source on some supported platforms and
+	// hard-links the symlink inode on others. Both outcomes must be recognized
+	// so the just-created destination link can be removed without touching the
+	// symlink or its target.
+	current, err = os.Stat(source)
+	return err == nil && os.SameFile(current, linked)
+}
+
+func verifyCompleteFile(file *os.File, path string, manifest fileManifest) (os.FileInfo, error) {
+	before, err := file.Stat()
+	if err != nil {
+		return nil, problem("io_error", "stat completed file: %v", err)
+	}
+	if !before.Mode().IsRegular() || before.Size() != manifest.Size {
+		return nil, problem("integrity_error", "completed file size changed")
+	}
+	if err := verifyOpenPath(file, path, before); err != nil {
+		return nil, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, problem("io_error", "rewind completed file: %v", err)
+	}
+	digest := sha256.New()
+	if _, err := io.Copy(digest, file); err != nil {
+		return nil, problem("io_error", "hash completed file: %v", err)
+	}
+	if actual := hex.EncodeToString(digest.Sum(nil)); actual != manifest.SHA256 {
+		return nil, problem("integrity_error", "final sha256 mismatch")
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return nil, problem("io_error", "restat completed file: %v", err)
+	}
+	if !after.Mode().IsRegular() || after.Size() != before.Size() || !os.SameFile(before, after) {
+		return nil, problem("unsafe_target", "completed file changed while it was hashed")
+	}
+	if err := verifyOpenPath(file, path, after); err != nil {
+		return nil, err
+	}
+	return after, nil
+}
+
+func verifyOpenPath(file *os.File, path string, expected os.FileInfo) error {
+	currentFile, err := file.Stat()
+	if err != nil {
+		return problem("io_error", "stat open completed file: %v", err)
+	}
+	currentPath, err := os.Lstat(path)
+	if err != nil {
+		return problem("unsafe_target", "inspect completed path: %v", err)
+	}
+	if !currentFile.Mode().IsRegular() || currentPath.Mode()&os.ModeSymlink != 0 || !currentPath.Mode().IsRegular() ||
+		!os.SameFile(expected, currentFile) || !os.SameFile(expected, currentPath) {
+		return problem("unsafe_target", "completed path no longer names the hashed file")
+	}
+	return nil
+}
+
+func verifyLinkedFile(file *os.File, partial, destination string, hashedInfo, createdInfo os.FileInfo) error {
+	if createdInfo.Mode()&os.ModeSymlink != 0 || !createdInfo.Mode().IsRegular() || !os.SameFile(hashedInfo, createdInfo) {
+		return problem("unsafe_target", "new destination does not name the hashed file")
+	}
+	if err := verifyOpenPath(file, partial, hashedInfo); err != nil {
+		return err
+	}
+	current, err := os.Lstat(destination)
+	if err != nil || current.Mode()&os.ModeSymlink != 0 || !current.Mode().IsRegular() ||
+		!os.SameFile(createdInfo, current) || !os.SameFile(hashedInfo, current) {
+		return problem("unsafe_target", "destination changed after it was linked")
+	}
+	return nil
+}
+
+func cleanupLinkedFailure(destination string, createdInfo os.FileInfo, cause error) error {
+	if err := removeVerifiedEntry(destination, createdInfo); err != nil {
+		return problem("unsafe_target", "%v; refusing to delete a replaced destination: %v", cause, err)
+	}
+	return cause
+}
+
+func removeVerifiedRegular(path string, expected os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if current.Mode()&os.ModeSymlink != 0 || !current.Mode().IsRegular() || !os.SameFile(expected, current) {
+		return problem("unsafe_target", "%s no longer names the verified file", filepath.Base(path))
+	}
+	return removeVerifiedEntry(path, expected)
+}
+
+func removeVerifiedEntry(path string, expected os.FileInfo) error {
+	directory := filepath.Dir(path)
+	quarantine, err := os.MkdirTemp(directory, ".fleet-transfer-link-*")
+	if err != nil {
+		return problem("io_error", "create link cleanup quarantine: %v", err)
+	}
+	if err := os.Chmod(quarantine, 0o700); err != nil {
+		_ = os.Remove(quarantine)
+		return problem("io_error", "protect link cleanup quarantine: %v", err)
+	}
+	defer os.Remove(quarantine)
+
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(expected, current) {
+		return problem("unsafe_target", "%s was replaced", filepath.Base(path))
+	}
+	movedPath := filepath.Join(quarantine, "link")
+	if err := os.Rename(path, movedPath); err != nil {
+		return problem("io_error", "quarantine new destination link: %v", err)
+	}
+	moved, err := os.Lstat(movedPath)
+	if err != nil || !os.SameFile(expected, moved) {
+		if _, currentErr := os.Lstat(path); errors.Is(currentErr, os.ErrNotExist) {
+			_ = os.Rename(movedPath, path)
+		}
+		return problem("unsafe_target", "%s changed while being quarantined", filepath.Base(path))
+	}
+	if err := os.Remove(movedPath); err != nil {
+		return problem("io_error", "delete new destination link: %v", err)
+	}
+	_ = syncDirectory(directory)
+	return nil
+}
+
 func (t *targetFile) cancel() error {
+	if t.published {
+		return nil
+	}
 	if t.file == nil {
 		return problem("io_error", "target file is not open")
 	}
@@ -495,6 +799,14 @@ func decodeState(file *os.File) (resumeState, error) {
 }
 
 func openRegular(path string, flags int) (*os.File, error) {
+	return openRegularPath(path, flags, true)
+}
+
+func openRegularUnmodified(path string, flags int) (*os.File, error) {
+	return openRegularPath(path, flags, false)
+}
+
+func openRegularPath(path string, flags int, protect bool) (*os.File, error) {
 	before, err := os.Lstat(path)
 	if err != nil {
 		return nil, problem("invalid_path", "inspect %s: %v", filepath.Base(path), err)
@@ -516,9 +828,11 @@ func openRegular(path string, flags int) (*os.File, error) {
 		_ = file.Close()
 		return nil, problem("unsafe_target", "%s changed while it was being opened", filepath.Base(path))
 	}
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
-		return nil, problem("io_error", "protect %s: %v", filepath.Base(path), err)
+	if protect {
+		if err := file.Chmod(0o600); err != nil {
+			_ = file.Close()
+			return nil, problem("io_error", "protect %s: %v", filepath.Base(path), err)
+		}
 	}
 	return file, nil
 }

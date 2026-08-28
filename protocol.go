@@ -16,7 +16,7 @@ import (
 const (
 	protocolName            = "fleet.plugin.peer.v1"
 	protocolVersion         = 2
-	resumeStateVersion      = 1
+	resumeStateVersion      = 2
 	peerABIVersion     byte = 1
 	frameHeaderSize         = 12
 	maxControlFrame         = 64 << 10
